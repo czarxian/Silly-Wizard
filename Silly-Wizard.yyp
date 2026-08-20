@@ -41,6 +41,8 @@
     {"$GMIncludedFile":"","%Name":"runtime_paths.json","CopyToMask":-1,"filePath":"datafiles","name":"runtime_paths.json","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
     {"$GMIncludedFile":"","%Name":"example_msr.json","CopyToMask":-1,"filePath":"datafiles/sets","name":"example_msr.json","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
     {"$GMIncludedFile":"","%Name":"Silly-Wizard.lnk","CopyToMask":-1,"filePath":"datafiles","name":"Silly-Wizard.lnk","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
+    {"$GMIncludedFile":"","%Name":"Embellishment Library.csv","CopyToMask":-1,"filePath":"datafiles/source","name":"Embellishment Library.csv","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
+    {"$GMIncludedFile":"","%Name":"Embellishment Library.old.replace.csv","CopyToMask":-1,"filePath":"datafiles/source","name":"Embellishment Library.old.replace.csv","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
     {"$GMIncludedFile":"","%Name":"Afternoon at the Green Monster.abc","CopyToMask":-1,"filePath":"datafiles/tunes/_incoming","name":"Afternoon at the Green Monster.abc","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
     {"$GMIncludedFile":"","%Name":"Dalnahasaig.abc","CopyToMask":-1,"filePath":"datafiles/tunes/_incoming","name":"Dalnahasaig.abc","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
     {"$GMIncludedFile":"","%Name":"Don't Stop Rockin.abc","CopyToMask":-1,"filePath":"datafiles/tunes/_incoming","name":"Don't Stop Rockin.abc","resourceType":"GMIncludedFile","resourceVersion":"2.0",},
