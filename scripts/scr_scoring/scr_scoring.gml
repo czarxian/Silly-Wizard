@@ -24,7 +24,7 @@ function scoring_get_player_id() {
 /// @function scoring_get_selected_tune_channel()
 /// @description Return the currently selected tune MIDI channel, or -1 when no part-specific selection is active.
 /// @returns {real} Selected tune channel, or -1 when unavailable.
-/// @reads   global.timeline_cfg.tune_channel, global.selected_player_tune_channel
+/// @reads   global.timeline_cfg.tune_channel, global.selected_player_tune_channel, scr_voice_registry.gml static voice table
 function scoring_get_selected_tune_channel() {
     var channel = -1;
 
@@ -36,8 +36,11 @@ function scoring_get_selected_tune_channel() {
     }
 
     if (channel < 0) return -1;
-    if (channel < 2 || channel > 5) return -1;
-    return channel;
+    var _entry = voice_registry_entry_for_channel(channel);
+    if (is_undefined(_entry)
+        || !bool(variable_struct_get(_entry, "selectable"))
+        || !bool(variable_struct_get(_entry, "scorable"))) return -1;
+    return real(variable_struct_get(_entry, "channel"));
 }
 
 /// @function scoring_get_selected_part_key()
@@ -83,6 +86,28 @@ function scoring_get_context_key(_tune_id, _player_id, _bpm, _swing, _part_key =
 function scoring_measure_entries_from_timeline() {
     var entries = [];
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return entries;
+
+    var _starts = global.timeline_state[$ "structural_measure_starts"] ?? [];
+    if (is_array(_starts) && array_length(_starts) > 0) {
+        for (var _start_index = 0; _start_index < array_length(_starts); _start_index++) {
+            var _start = _starts[_start_index];
+            if (!is_struct(_start)) continue;
+            var _start_ms = real(_start[$ "t"] ?? 0);
+            var _end_ms = (_start_index + 1 < array_length(_starts))
+                ? real(_starts[_start_index + 1][$ "t"] ?? _start_ms)
+                : _start_ms + max(1, real(global.timeline_state[$ "measure_ms"] ?? 1000));
+            array_push(entries, {
+                measure: floor(real(_start[$ "m"] ?? -1)),
+                part: max(1, floor(real(_start[$ "p"] ?? 1))),
+                start_ms: _start_ms,
+                end_ms: max(_start_ms + 0.001, _end_ms),
+                nav_idx: floor(real(_start[$ "seq"] ?? _start_index)),
+                struct_idx: floor(real(_start[$ "seq"] ?? _start_index))
+            });
+        }
+        return entries;
+    }
+    if (!gv_structural_diagnostics_fallback_enabled()) return entries;
 
     if (variable_struct_exists(global.timeline_state, "measure_nav_entries")
         && is_array(variable_struct_get(global.timeline_state, "measure_nav_entries"))
@@ -1290,11 +1315,18 @@ function scoring_build_ms_overlap_summary(_export_info = undefined, _judge_id = 
                 }
             }
 
-            // Build nav from bar_events.
-            // bar_events in playback_context have absolute times (scr_playback_context_build_for_set
-            // deep-copies them and syncs all time fields to the offset-mutated value).
-            var _bar_evts = _seg[$ "bar_events"] ?? [];
-            var _nav = gv_build_measure_nav_map(_bar_evts);
+            // Use the prebuilt canonical segment nav. Runtime timestamps are used only
+            // to clip scoring windows, never to create measure identity.
+            var _nav = (is_array(_seg_score_cache)
+                && _si >= 0 && _si < array_length(_seg_score_cache)
+                && is_struct(_seg_score_cache[_si]))
+                ? (_seg_score_cache[_si][$ "measure_nav"] ?? {}) : {};
+            if (!is_struct(_nav) || !is_array(_nav[$ "entries"] ?? []) || array_length(_nav[$ "entries"]) == 0) {
+                var _bar_evts = _seg[$ "bar_events"] ?? [];
+                if (!is_array(_bar_evts)) _bar_evts = [];
+                _nav = gv_build_measure_nav_map(_bar_evts);
+            }
+            if (!is_struct(_nav) || !is_array(_nav[$ "entries"] ?? []) || array_length(_nav[$ "entries"]) == 0) continue;
             var _seg_start_ms = real(_seg[$ "start_ms"] ?? 0);
             var _seg_end_ms   = real(_seg[$ "end_ms"]   ?? 0);
             // Clamp the last entry's end_ms to the segment boundary (gv_build_measure_nav_map
@@ -4189,9 +4221,7 @@ function scoring_profile_get_player_id(_player_id = undefined) {
 /// @description Return the root config directory path ("datafiles/config").
 /// @returns {string}  Root folder path
 function scoring_profile_get_root_folder() {
-    var config_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("config")
-        : "datafiles/config/";
+    var config_root = scr_path("config");
     if (string_copy(config_root, string_length(config_root), 1) == "/") {
         config_root = string_copy(config_root, 1, string_length(config_root) - 1);
     }
@@ -4603,11 +4633,13 @@ function scoring_player_settings_resolve_midi_output_index(_saved_name, _saved_i
 }
 
 /// @function scoring_player_settings_load_for_player(_player_id)
-/// @description Load app_settings.json and write all player settings to globals (MIDI devices, chanter, metronome, notebeam). Returns true on success.
+/// @description Load app_settings.json, retain the configured output identity, and write player settings to globals.
 /// @param {string} [_player_id]  Player ID or undefined
 /// @returns {bool}  true
-/// @writes  global.midi_input_device, global.midi_input_device_name, global.midi_output_device, global.midi_output_device_name, global.midi_input_channel, global.midi_ouput_channel, global.MIDI_chanter, global.metronome_mode, global.metronome_pattern_selection, global.metronome_volume, global.timeline_cfg
-/// @callers obj_game_controller Create
+/// @reads player app settings, MIDI device lists
+/// @writes global.midi_output_readiness, global.midi_input_device, global.midi_input_device_name, global.midi_output_device, global.midi_output_device_name, global.midi_input_channel, global.midi_ouput_channel, global.MIDI_chanter, global.metronome_mode, global.metronome_pattern_selection, global.metronome_volume, global.timeline_cfg
+/// @objects none
+/// @callers obj_game_controller Create, scr_select_player
 function scoring_player_settings_load_for_player(_player_id = undefined) {
     var fallback = {
         schema_version: 1,
@@ -4641,6 +4673,11 @@ function scoring_player_settings_load_for_player(_player_id = undefined) {
     } else {
         global.midi_output_device = 0;
         global.midi_output_device_name = "no MIDI output devices found";
+    }
+    if (variable_global_exists("midi_output_readiness") && is_struct(global.midi_output_readiness)) {
+        var wanted_output = string_trim(out_name_saved);
+        global.midi_output_readiness.configured_name = (wanted_output != "" && wanted_output != "not selected"
+            && wanted_output != "no MIDI output devices found") ? wanted_output : global.midi_output_device_name;
     }
     
     scoring_calibration_debug_log("[LOAD_MIDI] Resolved: in='" + global.midi_input_device_name + "' out='" + global.midi_output_device_name + "'");
@@ -4682,12 +4719,23 @@ function scoring_player_settings_load_for_player(_player_id = undefined) {
     return true;
 }
 
-/// @function scoring_tune_override_key(_tune_filename)
-/// @description Derive a canonical tune override key from path (basename, lowercase). Reads global.current_tune_filename or global.current_set if filename not provided.
-/// @param {string} [_tune_filename]  Optional explicit path; falls back to current tune/set
-/// @returns {string}  Lowercase filename key (e.g. "scotland_the_brave.json") or ""
-/// @reads   global.current_tune_filename, global.current_set, global.current_set_item_index
-function scoring_tune_override_key(_tune_filename = undefined) {
+/// @function scoring_tune_override_key(_tune_filename, _tune_uid)
+/// @description Derive a stable UID key when available, otherwise use the legacy lowercase filename key.
+/// @param {string} [_tune_filename] Optional explicit path; falls back to current tune/set.
+/// @param {string} [_tune_uid] Canonical tune UID, preferred over filename.
+/// @returns {string} UID key or legacy filename key, or "".
+/// @reads global.current_tune_filename, global.current_tune_uid, global.current_set, global.current_set_item_index
+/// @writes none
+/// @objects none
+/// @callers per-player tune preference load, resolve, save, apply, and workbench paths
+function scoring_tune_override_key(_tune_filename = undefined, _tune_uid = undefined) {
+    var uid = string_trim(string(_tune_uid ?? ""));
+    if (uid == "" && is_undefined(_tune_uid) && is_undefined(_tune_filename)
+        && variable_global_exists("current_tune_uid")) {
+        uid = string_trim(string(global.current_tune_uid));
+    }
+    if (uid != "") return "uid:" + string_lower(uid);
+
     var source = "";
     if (!is_undefined(_tune_filename)) {
         source = string(_tune_filename);
@@ -4712,6 +4760,80 @@ function scoring_tune_override_key(_tune_filename = undefined) {
     if (last_sep > 0 && last_sep < n) source = string_copy(source, last_sep + 1, n - last_sep);
 
     return string_lower(source);
+}
+
+/// @function scoring_tune_overrides_resolve_for_tune(_tune_filename, _tune_uid)
+/// @description Find a player preference by UID and migrate a matching legacy filename entry on first use.
+/// @param {string} _tune_filename Tune artifact path or filename.
+/// @param {string} _tune_uid Canonical tune UID.
+/// @returns {struct|undefined} Preference values, or undefined when none exist.
+/// @reads global.player_tune_overrides
+/// @writes global.player_tune_overrides and the current player's tune_overrides.json on migration.
+/// @objects none
+/// @callers scoring_tune_override_apply_current, scoring_tune_overrides_save_for_tune, scr_tune_workbench_get_player_settings
+function scoring_tune_overrides_resolve_for_tune(_tune_filename, _tune_uid)
+{
+    var _store = scoring_tune_overrides_get_store();
+    var _uid_key = scoring_tune_override_key(_tune_filename, _tune_uid);
+    if (_uid_key != "" && variable_struct_exists(_store, _uid_key)) return _store[$ _uid_key];
+
+    var _legacy_key = scoring_tune_override_key(_tune_filename, "");
+    if (_legacy_key == "" || !variable_struct_exists(_store, _legacy_key)) return undefined;
+
+    var _legacy = _store[$ _legacy_key];
+    if (!is_struct(_legacy)) return undefined;
+    if (_uid_key != "" && _uid_key != _legacy_key) {
+        _store[$ _uid_key] = variable_clone(_legacy);
+        global.player_tune_overrides = _store;
+        if (!scoring_tune_overrides_save_for_player()) {
+            show_debug_message("[TUNE-OVERRIDE] Legacy preference migration could not be persisted for " + _uid_key);
+        }
+    }
+    return _legacy;
+}
+
+/// @function scoring_tune_overrides_save_for_tune(_tune_filename, _tune_uid, _values)
+/// @description Save per-player BPM, swing, and grace preferences without changing active runtime tune state.
+/// @param {string} _tune_filename Tune artifact path or filename.
+/// @param {string} _tune_uid Canonical tune UID.
+/// @param {struct} _values Preference fields to update.
+/// @returns {bool} True when the preference store was persisted.
+/// @reads global.player_tune_overrides
+/// @writes global.player_tune_overrides and the current player's tune_overrides.json.
+/// @objects none
+/// @callers scr_tune_workbench_handle_detail_click
+function scoring_tune_overrides_save_for_tune(_tune_filename, _tune_uid, _values)
+{
+    if (!is_struct(_values)) {
+        show_debug_message("[TUNE-OVERRIDE] Cannot save preferences: values must be a struct.");
+        return false;
+    }
+    var _key = scoring_tune_override_key(_tune_filename, _tune_uid);
+    if (_key == "") {
+        show_debug_message("[TUNE-OVERRIDE] Cannot save preferences without a tune identity.");
+        return false;
+    }
+
+    var _existing = scoring_tune_overrides_resolve_for_tune(_tune_filename, _tune_uid);
+    var _override = is_struct(_existing) ? variable_clone(_existing) : {
+        bpm: 120,
+        swing_mult: 0,
+        gracenote_override_ms: 0,
+        notebeam_measures_ahead: 2.0,
+        notebeam_measures_behind: 1.0
+    };
+    var _fields = ["bpm", "swing_mult", "gracenote_override_ms"];
+    for (var _i = 0; _i < array_length(_fields); _i++) {
+        var _field = _fields[_i];
+        if (variable_struct_exists(_values, _field)) {
+            _override[$ _field] = real(variable_struct_get(_values, _field));
+        }
+    }
+
+    var _store = scoring_tune_overrides_get_store();
+    _store[$ _key] = _override;
+    global.player_tune_overrides = _store;
+    return scoring_tune_overrides_save_for_player();
 }
 
 /// @function scoring_tune_overrides_get_store()
@@ -4800,22 +4922,29 @@ function scoring_tune_overrides_load_for_player(_player_id = undefined) {
     return store;
 }
 
-/// @function scoring_tune_override_apply_current(_tune_filename)
+/// @function scoring_tune_override_apply_current(_tune_filename, _tune_uid)
 /// @description Apply the stored per-tune override (bpm/swing/gracenote/notebeam zoom) for the given tune to runtime globals.
 /// @param {string} [_tune_filename]  Tune path; falls back to current tune
+/// @param {string} [_tune_uid] Canonical tune UID.
 /// @returns {bool}  true if override found and applied, false if not found
 /// @reads   global.player_tune_overrides (via get_store)
 /// @writes  global.current_tune_filename, global.current_bpm, global.swing_mult, global.gracenote_override_ms, global.timeline_cfg.measures_ahead/measures_behind
-function scoring_tune_override_apply_current(_tune_filename = undefined) {
-    var key = scoring_tune_override_key(_tune_filename);
+/// @objects none
+/// @callers single-tune load flow, player switch
+function scoring_tune_override_apply_current(_tune_filename = undefined, _tune_uid = undefined) {
+    var filename_key = scoring_tune_override_key(_tune_filename, "");
+    var uid = string_trim(string(_tune_uid ?? ""));
+    if (uid == "" && is_undefined(_tune_filename) && variable_global_exists("current_tune_uid")) {
+        uid = string_trim(string(global.current_tune_uid));
+    }
+    var key = scoring_tune_override_key(_tune_filename, uid);
     if (key == "") return false;
 
-    global.current_tune_filename = key;
-
-    var store = scoring_tune_overrides_get_store();
-    if (!variable_struct_exists(store, key)) return false;
-
-    var ov = store[$ key];
+    if (filename_key != "") global.current_tune_filename = filename_key;
+    var ov = (uid != "")
+        ? scoring_tune_overrides_resolve_for_tune(_tune_filename, uid)
+        : (variable_struct_exists(scoring_tune_overrides_get_store(), key)
+            ? scoring_tune_overrides_get_store()[$ key] : undefined);
     if (!is_struct(ov)) return false;
 
     if (variable_struct_exists(ov, "bpm")) global.current_bpm = real(ov[$ "bpm"]);
@@ -4843,17 +4972,25 @@ function scoring_tune_override_apply_current(_tune_filename = undefined) {
     return true;
 }
 
-/// @function scoring_tune_override_save_current(_tune_filename)
+/// @function scoring_tune_override_save_current(_tune_filename, _tune_uid)
 /// @description Save current runtime bpm/swing/gracenote/notebeam zoom globals into the tune override store and write to disk.
 /// @param {string} [_tune_filename]  Tune path; falls back to current tune
+/// @param {string} [_tune_uid] Canonical tune UID.
 /// @returns {bool}  true if saved successfully
 /// @reads   global.current_bpm, global.swing_mult, global.gracenote_override_ms, global.timeline_cfg.measures_ahead/measures_behind
 /// @writes  global.current_tune_filename, global.player_tune_overrides (via store)
-function scoring_tune_override_save_current(_tune_filename = undefined) {
-    var key = scoring_tune_override_key(_tune_filename);
+/// @objects none
+/// @callers tune settings +/- handlers, notebeam zoom button
+function scoring_tune_override_save_current(_tune_filename = undefined, _tune_uid = undefined) {
+    var filename_key = scoring_tune_override_key(_tune_filename, "");
+    var uid = string_trim(string(_tune_uid ?? ""));
+    if (uid == "" && is_undefined(_tune_filename) && variable_global_exists("current_tune_uid")) {
+        uid = string_trim(string(global.current_tune_uid));
+    }
+    var key = scoring_tune_override_key(_tune_filename, uid);
     if (key == "") return false;
 
-    global.current_tune_filename = key;
+    if (filename_key != "") global.current_tune_filename = filename_key;
 
     var store = scoring_tune_overrides_get_store();
     var _cfg = (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg))

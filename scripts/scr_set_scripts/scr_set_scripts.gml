@@ -51,6 +51,25 @@ function scr_set_init_global() {
     global.playback_set_measure_nav_all = []; // flat prebuilt measure-nav table across all set segments
 }
 
+/// @function scr_set_load_pipeline_tune(_filename)
+/// @description Load one set tune through the canonical manifest/cache path without mutating global.tune.
+/// @param {string} _filename  Any artifact path inside the tune folder
+/// @returns {struct|undefined} Legacy-compatible wrapper containing canonical tune_data
+/// @reads tune manifest, ABC source, compiled cache and optional score manifest
+/// @writes stale compiled cache/manifest through scr_tune_load_manifest_struct
+/// @objects none
+/// @callers set preprocessing and boundary planning
+function scr_set_load_pipeline_tune(_filename) {
+    var _loaded = scr_tune_load_manifest_struct(_filename);
+    if (!_loaded[$ "ok"]) {
+        tune_diagnostics_log(_loaded[$ "diagnostics"], "[SET-TUNE]");
+        return undefined;
+    }
+    var _tune_data = _loaded[$ "tune_data"];
+    _tune_data[$ "score_manifest"] = scr_score_manifest_read(_tune_data[$ "filename"]) ?? {};
+    return { tune_data: _tune_data, manifest: _loaded[$ "manifest"] };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Transition Contract Validation (Phase 2)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,23 +77,27 @@ function scr_set_init_global() {
 /// @function scr_set_validate_transition_contract(_tune_struct)
 /// @description Validate that a transition tune export includes required contract fields.
 ///              Fails if: declared replacement counts > 0 but no matching group is exported.
-/// @param _tune_struct  Loaded tune struct from scr_tune_load_to_struct()
+/// @param _tune_struct  Canonical manifest-backed tune wrapper
 /// @returns bool — true if valid, false on violation
 function scr_set_validate_transition_contract(_tune_struct) {
     if (!is_struct(_tune_struct)) return true; // not a loaded tune, skip
     
-    var meta = _tune_struct[$ "tune_data"] ?? {};
+    var _tune_data = _tune_struct[$ "tune_data"] ?? {};
+    var meta = _tune_data[$ "tune_metadata"] ?? {};
     var rhythm = string(meta[$ "rhythm"] ?? "");
+    var title = string_lower(string(meta[$ "title"] ?? ""));
     
-    if (rhythm != "transition") return true; // not a transition, always valid
+    if (string_lower(rhythm) != "transition" && string_pos("transition", title) <= 0) return true;
     
-    // Extract declared replacement counts from metadata
-    var prior_count = floor(real(meta[$ "head_cut_measures"] ?? 0));
-    var bridge_count = floor(real(meta[$ "bridge_measures"] ?? 0));
-    var follow_count = floor(real(meta[$ "tail_cut_measures"] ?? 0));
+    // Extract declared replacement counts from metadata. Fields may be present but blank
+    // ("") in authored metadata; real("") throws, so route through the same blank-safe
+    // parser used for other cut-beat/measure metadata instead of a bare `?? 0`.
+    var prior_count = floor(scr_set_parse_cut_beats(meta[$ "head_cut_measures"]));
+    var bridge_count = floor(scr_set_parse_cut_beats(meta[$ "bridge_measures"]));
+    var follow_count = floor(scr_set_parse_cut_beats(meta[$ "tail_cut_measures"]));
     
     // Check if score manifest exists
-    var manifest = meta[$ "score_manifest"] ?? undefined;
+    var manifest = _tune_data[$ "score_manifest"] ?? undefined;
     if (!is_struct(manifest)) {
         show_debug_message("  [VALIDATION] WARNING: transition tune has no score_manifest; replacement boundaries may be undefined");
         return true; // warn but don't fail (older exports)
@@ -145,17 +168,14 @@ function scr_set_build_boundary_plan(_tunes, _segments) {
     
     // Scan each segment to find transitions and validate contract
     for (var ti = 0; ti < n; ti++) {
-        var seg = _segments[ti];
-        if (!is_struct(seg)) continue;
-        
-        var tune_file = string(seg[$ "tune_file"] ?? seg[$ "filename"] ?? "");
-        var is_transition = (string(seg[$ "tune_rhythm"] ?? "") == "transition");
-        
-        if (!is_transition) continue;
-        
-        // Load full tune struct to validate contract
+        var entry = _tunes[ti];
+        if (!is_struct(entry)) continue;
+
+        var tune_file = string(entry[$ "filename"] ?? entry[$ "tune_uid"] ?? "");
         var tune_path = scr_set_resolve_tune_path(tune_file);
-        var tune_struct = scr_tune_load_to_struct(tune_path);
+        var tune_struct = scr_set_load_pipeline_tune(tune_path);
+        if (!is_struct(tune_struct)) return false;
+        if (!scr_set_is_transition_tune(entry, tune_struct)) continue;
         
         if (!scr_set_validate_transition_contract(tune_struct)) {
             show_debug_message("  [BOUNDARY PLAN] FAILED: transition at segment " + string(ti) + " violates contract");
@@ -164,10 +184,11 @@ function scr_set_build_boundary_plan(_tunes, _segments) {
         
         // Extract declared replacement counts
         if (!is_struct(tune_struct)) continue;
-        var meta = is_struct(tune_struct[$ "tune_data"] ?? undefined) ? tune_struct[$ "tune_data"] : {};
-        var prior_count = floor(real(meta[$ "head_cut_measures"] ?? 0));
-        var bridge_count = floor(real(meta[$ "bridge_measures"] ?? 0));
-        var follow_count = floor(real(meta[$ "tail_cut_measures"] ?? 0));
+        var _tune_data = tune_struct[$ "tune_data"];
+        var meta = _tune_data[$ "tune_metadata"];
+        var prior_count = floor(scr_set_parse_cut_beats(meta[$ "head_cut_measures"]));
+        var bridge_count = floor(scr_set_parse_cut_beats(meta[$ "bridge_measures"]));
+        var follow_count = floor(scr_set_parse_cut_beats(meta[$ "tail_cut_measures"]));
         
         // Apply boundary plan using struct accessor notation
         if (ti > 0) {
@@ -285,10 +306,13 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
     var segments   = [];
     var offset_ms  = 0;   // running time cursor
 
+    var _initial_countin_duration_ms = 0;
+    var _initial_countin_enabled = (_count_in_measures > 0);
+
     // ── optional count-in for first tune ──────────────────────────────────
     if (_count_in_measures > 0) {
         var first_entry  = global.active_set.tunes[0];
-        var first_struct = scr_tune_load_to_struct(scr_set_resolve_tune_path(string(first_entry[$ "filename"] ?? "")));
+        var first_struct = scr_set_load_pipeline_tune(scr_set_resolve_tune_path(string(first_entry[$ "filename"] ?? "")));
         if (!is_undefined(first_struct)) {
             var ci_bpm    = scr_set_entry_bpm(first_entry, first_struct) * real(global.active_set.set_bpm_percent ?? 1.0);
             var _td = first_struct[$ "tune_data"] ?? {};
@@ -304,8 +328,9 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             var ci_events   = metronome_generate_countin_events(first_struct, ci_settings, _count_in_measures);
             var ci_duration = scr_set_beats_duration_ms(ci_bpm, ci_meter, _count_in_measures * ci_beats_per_measure);
             // count-in events start at time=0; offset_ms is 0 here so just append
+            scr_set_stamp_empty_run_ref(ci_events, -1);
             scr_set_append_events(all_events, ci_events);
-            offset_ms += ci_duration;
+            _initial_countin_duration_ms = ci_duration;
         }
     }
 
@@ -318,7 +343,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
         show_debug_message("  [Set tune " + string(ti + 1) + "/" + string(tune_count) + "] " + filename);
 
         // load tune without touching global.tune
-        var tune_struct = scr_tune_load_to_struct(filename);
+        var tune_struct = scr_set_load_pipeline_tune(filename);
         if (is_undefined(tune_struct)) {
             show_debug_message("  ERROR: Failed to load tune — aborting set preprocess");
             return false;
@@ -340,22 +365,22 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
         if (ti > 0) {
             var prev_entry = global.active_set.tunes[ti - 1];
             var prev_file = scr_set_resolve_tune_path(string(prev_entry[$ "filename"] ?? ""));
-            var prev_struct = scr_tune_load_to_struct(prev_file);
+            var prev_struct = scr_set_load_pipeline_tune(prev_file);
             if (!is_undefined(prev_struct) && scr_set_is_transition_tune(prev_entry, prev_struct)) {
                 // Validate: if transition uses measure-based head cuts, its meter must match
                 // this tune's meter (the measure→beat conversion uses transition's meter).
-                var _prev_head_measures = scr_set_parse_cut_beats(prev_struct.tune_data.tune_metadata[$ "head_cut_measures"] ?? "");
+                var _prev_head_measures = scr_set_parse_cut_beats(prev_struct[$ "tune_data"][$ "tune_metadata"][$ "head_cut_measures"] ?? "");
                 if (_prev_head_measures > 0) {
                     var _trans_bpm_val = scr_set_transition_beats_per_measure(prev_struct);
                     var _cur_bpm_val   = scr_set_transition_beats_per_measure(tune_struct);
                     if (_trans_bpm_val != _cur_bpm_val) {
-                        show_error(
-                            "Transition head_cut_measures METER MISMATCH:\n" +
-                            "Transition '" + string(prev_struct.tune_data.tune_metadata[$ "title"] ?? "?") +
+                        show_debug_message(
+                            "ERROR: Transition head_cut_measures METER MISMATCH: " +
+                            "Transition '" + string(prev_struct[$ "tune_data"][$ "tune_metadata"][$ "title"] ?? "?") +
                             "' has beats_per_measure=" + string(_trans_bpm_val) +
-                            " but tune '" + string(tune_struct.tune_data.tune_metadata[$ "title"] ?? "?") +
-                            "' has " + string(_cur_bpm_val) + ".\n" +
-                            "Use head_cut_beats instead to specify beats directly.", true);
+                            " but tune '" + string(tune_struct[$ "tune_data"][$ "tune_metadata"][$ "title"] ?? "?") +
+                            "' has " + string(_cur_bpm_val) + ". Use head_cut_beats instead.");
+                        return false;
                     }
                 }
                 var prev_cuts = scr_set_get_transition_cuts(prev_struct);
@@ -368,22 +393,22 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
         if (ti < tune_count - 1) {
             var next_entry = global.active_set.tunes[ti + 1];
             var next_file = scr_set_resolve_tune_path(string(next_entry[$ "filename"] ?? ""));
-            var next_struct = scr_tune_load_to_struct(next_file);
+            var next_struct = scr_set_load_pipeline_tune(next_file);
             if (!is_undefined(next_struct) && scr_set_is_transition_tune(next_entry, next_struct)) {
                 // Validate: if transition uses measure-based tail cuts, its meter must match
                 // this tune's meter (the measure→beat conversion uses transition's meter).
-                var _next_tail_measures = scr_set_parse_cut_beats(next_struct.tune_data.tune_metadata[$ "tail_cut_measures"] ?? "");
+                var _next_tail_measures = scr_set_parse_cut_beats(next_struct[$ "tune_data"][$ "tune_metadata"][$ "tail_cut_measures"] ?? "");
                 if (_next_tail_measures > 0) {
                     var _trans_bpm_val = scr_set_transition_beats_per_measure(next_struct);
                     var _cur_bpm_val   = scr_set_transition_beats_per_measure(tune_struct);
                     if (_trans_bpm_val != _cur_bpm_val) {
-                        show_error(
-                            "Transition tail_cut_measures METER MISMATCH:\n" +
-                            "Transition '" + string(next_struct.tune_data.tune_metadata[$ "title"] ?? "?") +
+                        show_debug_message(
+                            "ERROR: Transition tail_cut_measures METER MISMATCH: " +
+                            "Transition '" + string(next_struct[$ "tune_data"][$ "tune_metadata"][$ "title"] ?? "?") +
                             "' has beats_per_measure=" + string(_trans_bpm_val) +
-                            " but tune '" + string(tune_struct.tune_data.tune_metadata[$ "title"] ?? "?") +
-                            "' has " + string(_cur_bpm_val) + ".\n" +
-                            "Use tail_cut_beats instead to specify beats directly.", true);
+                            " but tune '" + string(tune_struct[$ "tune_data"][$ "tune_metadata"][$ "title"] ?? "?") +
+                            "' has " + string(_cur_bpm_val) + ". Use tail_cut_beats instead.");
+                        return false;
                     }
                 }
                 var next_cuts = scr_set_get_transition_cuts(next_struct);
@@ -401,8 +426,42 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             global.active_set.first_meter = metronome_normalize_time_sig(string(_tm2[$ "meter"] ?? "4/4"));
         }
 
-        // preprocess → tune events (0-based times)
-        var tune_events = scr_preprocess_tune(tune_struct, overrides);
+        // Build this segment from compiled unit-space layers (0-based times).
+        var _set_tune_data = tune_struct[$ "tune_data"];
+        var _set_authored = _set_tune_data[$ "authored"];
+        if (!is_struct(_set_authored)) _set_authored = {};
+        var tune_events = run_build(_set_tune_data[$ "compiled"], {
+            bpm: overrides[$ "bpm"],
+            swing_mult: real(overrides[$ "swing_mult"] ?? overrides[$ "swing"] ?? 0),
+            base_midi: 55,
+            default_channel: 2,
+            segment_index: ti,
+            gracenote_override_ms: overrides[$ "gracenote_override_ms"],
+            pointing_id: string(_set_authored[$ "pointing_id"] ?? "written"),
+            pulse_id: string(_set_authored[$ "pulse_id"] ?? ""),
+            grouping_id: string(_set_authored[$ "grouping_id"] ?? ""),
+            embellishment_variant_set: string(_set_authored[$ "embellishment_variant_set"] ?? ""),
+            head_cut_beats: real(overrides[$ "head_cut_beats"] ?? 0),
+            tail_cut_beats: real(overrides[$ "tail_cut_beats"] ?? 0)
+        });
+        if (!is_array(tune_events) || array_length(tune_events) == 0) {
+            show_debug_message("  ERROR: run_build produced no events; aborting set preprocess");
+            return false;
+        }
+
+        if (ti == 0 && _initial_countin_enabled) {
+            var _pickup_start_ms = 0;
+            for (var _pickup_event_index = 0; _pickup_event_index < array_length(tune_events); _pickup_event_index++) {
+                var _pickup_event = tune_events[_pickup_event_index];
+                if (string(_pickup_event[$ "type"] ?? "") == "marker"
+                    && string(_pickup_event[$ "marker_type"] ?? "") == "bar"
+                    && real(_pickup_event[$ "measure"] ?? 0) == 1) {
+                    _pickup_start_ms = real(_pickup_event[$ "time"] ?? 0);
+                    break;
+                }
+            }
+            offset_ms = max(0, _initial_countin_duration_ms - _pickup_start_ms);
+        }
 
         // generate metronome events aligned to these tune events
         var metro_settings = {
@@ -415,6 +474,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             events:    tune_events,
             tune_data: tune_struct[$ "tune_data"]
         }, metro_settings);
+        scr_set_stamp_empty_run_ref(metro_events, ti);
 
         // tune duration = last event time (add a small tail so next tune doesn't overlap)
         var tune_end_ms = scr_set_max_event_time(tune_events);
@@ -434,11 +494,15 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             if (_bli_trans_type != "gap") {
                 var _bli_next_entry  = global.active_set.tunes[ti + 1];
                 var _bli_next_path   = scr_set_resolve_tune_path(string(_bli_next_entry[$ "filename"] ?? ""));
-                var _bli_next_struct = scr_tune_load_to_struct(_bli_next_path);
+                var _bli_next_struct = scr_set_load_pipeline_tune(_bli_next_path);
                 if (!is_undefined(_bli_next_struct) && !scr_set_is_transition_tune(_bli_next_entry, _bli_next_struct)) {
                     var _bli = scr_set_compute_boundary_lead_in(
                         tune_struct, tune_events, _bli_next_struct,
                         seg_bpm * seg_bpm_percent, _bli_next_entry);
+                    if (string(_bli[$ "error"] ?? "") != "") {
+                        show_debug_message("  ERROR: " + string(_bli[$ "error"]) + " — aborting set preprocess");
+                        return false;
+                    }
                     boundary_lead_in_ms = real(_bli[$ "duration_ms"] ?? 0);
                     if (boundary_lead_in_ms > 0) {
                         scr_set_extend_last_note_off(tune_events, boundary_lead_in_ms);
@@ -450,6 +514,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
                         };
                         boundary_metro_events = metronome_generate_countin_events(
                             _bli_next_struct, _bli_settings, real(_bli[$ "leadin_measures"] ?? 0));
+                        scr_set_stamp_empty_run_ref(boundary_metro_events, -1);
                         show_debug_message("  [Boundary] Case " + string(_bli[$ "boundary_case"]) + " lead-in: "
                             + string(floor(boundary_lead_in_ms)) + "ms (seg "
                             + string(ti) + "→" + string(ti + 1) + ")");
@@ -493,6 +558,10 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
         // record segment BEFORE offsetting
         var _td4 = tune_struct[$ "tune_data"] ?? {};
         var _tm4 = _td4[$ "tune_metadata"] ?? {};
+        var _set_bars = is_struct(_td4[$ "compiled"] ?? undefined)
+            ? (_td4[$ "compiled"][$ "structure"][$ "bars"] ?? []) : [];
+        var _set_units_per_measure = is_struct(_td4[$ "compiled"] ?? undefined)
+            ? real(_td4[$ "compiled"][$ "beat_grid"][$ "units_per_measure"] ?? 0) : 0;
         var seg_title = string(_tm4[$ "title"] ?? filename);
         // seg_bpm and seg_bpm_percent are declared above for boundary lead-in computation
         array_push(segments, {
@@ -502,6 +571,8 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             bpm:         seg_bpm * seg_bpm_percent,
             meter:       metronome_normalize_time_sig(string(_tm4[$ "meter"] ?? "4/4")),
             score_manifest: _td4[$ "score_manifest"] ?? {},
+            score_bars: _set_bars,
+            score_units_per_measure: _set_units_per_measure,
             start_ms:       offset_ms,
             content_end_ms: offset_ms + tune_end_ms,
             end_ms:         offset_ms + tune_end_ms + boundary_lead_in_ms,
@@ -522,7 +593,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             if (trans_type == "gap") {
                 var gap_beats   = real(transition[$ "beats"] ?? 4);
                 var next_entry  = global.active_set.tunes[ti + 1];
-                var next_struct = scr_tune_load_to_struct(scr_set_resolve_tune_path(string(next_entry[$ "filename"] ?? "")));
+                var next_struct = scr_set_load_pipeline_tune(scr_set_resolve_tune_path(string(next_entry[$ "filename"] ?? "")));
                 if (!is_undefined(next_struct)) {
                     var gap_bpm   = scr_set_entry_bpm(next_entry, next_struct) * real(global.active_set.set_bpm_percent ?? 1.0);
                     var _td3 = next_struct[$ "tune_data"] ?? {};
@@ -539,6 +610,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
                     };
                     var gap_events = metronome_generate_countin_events(next_struct, gap_settings, gap_measures);
                     var gap_ms     = scr_set_beats_duration_ms(gap_bpm, gap_meter, gap_measures * gap_beats_per_measure);
+                    scr_set_stamp_empty_run_ref(gap_events, -1);
                     scr_set_offset_and_append(all_events, gap_events, offset_ms);
                     offset_ms += gap_ms;
                 }
@@ -573,7 +645,12 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
     global.active_set.boundary_plan = boundary_plan;
     
     // Keep legacy score override plan for backward compat (will deprecate in Phase 5)
-    global.active_set.score_override_plan = scr_set_build_score_override_plan(segments);
+    var _score_override_plan = scr_set_build_score_override_plan(segments);
+    if (_score_override_plan == false) {
+        show_debug_message("Set preprocess FAILED: transition score override validation error");
+        return false;
+    }
+    global.active_set.score_override_plan = _score_override_plan;
     global.active_set.active_segment_index = 0;
     global.active_set.is_loaded = true;
 
@@ -723,6 +800,7 @@ function scr_playback_context_build_for_set() {
             title:          s.title,
             bpm:            s.bpm,
             meter:          s.meter,
+            score_bars:     s[$ "score_bars"] ?? [],
             start_ms:       s.start_ms,
             content_end_ms: s.content_end_ms,
             end_ms:         s.end_ms,
@@ -793,12 +871,13 @@ function scr_set_build_score_override_plan(_segments) {
             var _seg_bpm   = _seg_bpm_from_meter(_segments[ti - 1]);
             var _img_count = array_length(priorGroup[$ "images"] ?? []);
             if (_img_count > 0 && _group_bpm != _seg_bpm) {
-                show_error(
+                show_debug_message(
                     "Transition score METER MISMATCH (prior_replace):\n" +
                     "Group beats_per_measure=" + string(_group_bpm) +
                     " but prior segment '" + string(_segments[ti - 1][$ "title"] ?? "?") +
                     "' has " + string(_seg_bpm) + ".\n" +
-                    "Transition: " + _trans_title, true);
+                    "Transition: " + _trans_title);
+                return false;
             }
         }
 
@@ -807,11 +886,12 @@ function scr_set_build_score_override_plan(_segments) {
             var _seg_bpm   = _seg_bpm_from_meter(_segments[ti]);
             var _img_count = array_length(bridgeGroup[$ "images"] ?? []);
             if (_img_count > 0 && _group_bpm != _seg_bpm) {
-                show_error(
+                show_debug_message(
                     "Transition score METER MISMATCH (bridge):\n" +
                     "Group beats_per_measure=" + string(_group_bpm) +
                     " but transition segment '" + _trans_title +
-                    "' has " + string(_seg_bpm) + ".", true);
+                    "' has " + string(_seg_bpm) + ".");
+                return false;
             }
         }
 
@@ -820,12 +900,13 @@ function scr_set_build_score_override_plan(_segments) {
             var _seg_bpm   = _seg_bpm_from_meter(_segments[ti + 1]);
             var _img_count = array_length(followGroup[$ "images"] ?? []);
             if (_img_count > 0 && _group_bpm != _seg_bpm) {
-                show_error(
+                show_debug_message(
                     "Transition score METER MISMATCH (follow_replace):\n" +
                     "Group beats_per_measure=" + string(_group_bpm) +
                     " but follow segment '" + string(_segments[ti + 1][$ "title"] ?? "?") +
                     "' has " + string(_seg_bpm) + ".\n" +
-                    "Transition: " + _trans_title, true);
+                    "Transition: " + _trans_title);
+                return false;
             }
         }
         // ───────────────────────────────────────────────────────────────────────
@@ -917,45 +998,25 @@ function scr_gameinfo_update_title(_seg_index) {
 }
 
 /// @function scr_set_resolve_tune_path(_filename)
-/// @description Resolve a tune filename to the subfolder structure:
-///              tunes/TuneName/TuneName.json
-///              Legacy datafiles/tunes paths are normalized to the canonical content-root tunes folder.
+/// @description Resolve a workspace-relative compiled artifact path for set playback.
 function scr_set_resolve_tune_path(_filename) {
     var p = string(_filename ?? "");
     p = string_trim(p);
     p = string_replace_all(p, "\\", "/");
 
-    var tunes_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("tunes")
-        : "tunes/";
-    var lower = string_lower(p);
-
-    if (string_pos("datafiles/tunes/", lower) == 1) {
-        var suffix_datafiles = string_copy(p, 17, string_length(p) - 16);
-        return tunes_root + suffix_datafiles;
-    }
-
-    if (string_pos("tunes/", lower) == 1) {
-        var suffix_tunes = string_copy(p, 7, string_length(p) - 6);
-        return tunes_root + suffix_tunes;
-    }
-
+    var tunes_root = scr_path("tunes");
     var has_sep = (string_pos("/", p) > 0);
-    var is_abs = (string_pos(":/", p) == 2) || (string_pos("//", p) == 1);
     if (has_sep) {
-        if (is_abs || file_exists(p)) {
-            return p;
-        }
         return tunes_root + p;
     }
 
-    // Strip .json extension to get the folder/file stem
+    // Bare set entries name a tune folder; compiled data has one fixed location.
     var _stem = p;
-    if (string_length(_stem) >= 5
-        && string_lower(string_copy(_stem, string_length(_stem) - 4, 5)) == ".json") {
-        _stem = string_copy(_stem, 1, string_length(_stem) - 5);
+    if (string_length(_stem) >= 14
+        && string_lower(string_copy(_stem, string_length(_stem) - 13, 14)) == ".compiled.json") {
+        _stem = string_copy(_stem, 1, string_length(_stem) - 14);
     }
-    return tunes_root + _stem + "/" + _stem + ".json";
+    return tunes_root + _stem + "/compiled/" + _stem + ".compiled.json";
 }
 
 /// @function scr_set_entry_bpm(_entry, _tune_struct)
@@ -1112,7 +1173,9 @@ function scr_set_extend_last_note_off(_events, _extend_ms) {
 /// @param _t2_struct         Loaded tune struct for tune 2
 /// @param _t1_effective_bpm  Resolved BPM for tune 1 (including set bpm_percent)
 /// @param _t2_entry          Set entry struct for tune 2 (for bpm override)
-/// @returns struct {case, duration_ms, hold_note_extension_ms, leadin_measures, leadin_bpm}
+/// @returns struct {case, duration_ms, hold_note_extension_ms, leadin_measures, leadin_bpm, error}
+///          `error` is a non-empty diagnostic string when T1's pickup metadata is inconsistent;
+///          callers must abort set preprocessing without playing rather than raise a modal error.
 /// @reads   global.active_set.set_bpm_percent
 /// @writes  none
 /// @callers scr_set_preprocess_and_build_playback
@@ -1125,8 +1188,13 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
         leadin_bpm:             120
     };
 
-    // Read T1 metadata
+    // Read canonical T1 structure. Event time remains a timing input only; pickup and
+    // measure-phase identity come from compiled L0/L1 metadata.
     var t1_meta         = _t1_struct.tune_data.tune_metadata;
+    var t1_compiled    = _t1_struct.tune_data[$ "compiled"] ?? {};
+    var t1_structure   = t1_compiled[$ "structure"] ?? {};
+    var t1_grid        = t1_compiled[$ "beat_grid"] ?? {};
+    var t1_measures    = t1_structure[$ "measures"] ?? [];
     var t1_meter        = metronome_normalize_time_sig(string(t1_meta[$ "meter"] ?? "4/4"));
     var t1_parts        = string_split(t1_meter, "/");
     var t1_beats_per_meas = (array_length(t1_parts) >= 1) ? real(t1_parts[0]) : 4;
@@ -1141,8 +1209,17 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     // 16 full measures = 129 units → 128 units when bars land at 128 because
     // the bar is placed one unit before the mathematical boundary) would
     // incorrectly appear to end on a measure boundary.
-    var t1_pickup_units   = real(t1_meta[$ "pickup_offset_units"] ?? 0);
-    var t1_units_per_meas = real(t1_meta[$ "units_per_measure"] ?? 0);
+    var t1_pickup_units = 0;
+    if (is_array(t1_measures) && array_length(t1_measures) > 0
+        && string(t1_measures[0][$ "pickup_role"] ?? "") == "pickup_head") {
+        t1_pickup_units = max(0, real(t1_measures[0][$ "end_units"] ?? 0)
+            - real(t1_measures[0][$ "start_units"] ?? 0));
+    }
+    var t1_units_per_meas = real(t1_grid[$ "units_per_measure"] ?? 0);
+    if (t1_units_per_meas <= 0) {
+        result.error = "scr_set_compute_boundary_lead_in: compiled T1 beat grid has no units_per_measure.";
+        return result;
+    }
     var t1_pickup_ms      = (t1_units_per_meas > 0)
         ? (t1_pickup_units * (t1_measure_ms / t1_units_per_meas))
         : 0;
@@ -1150,16 +1227,24 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     // Check if T1 ends mid-measure (phase-corrected).
     var t1_phase_ms = t1_tune_end_ms - t1_pickup_ms;
     if (t1_phase_ms < 0) {
-        show_error("scr_set_compute_boundary_lead_in: T1 pickup_ms (" + string(t1_pickup_ms)
-            + ") exceeds tune duration (" + string(t1_tune_end_ms) + "). Check pickup_offset_units metadata.", true);
+        result.error = "scr_set_compute_boundary_lead_in: T1 pickup_ms (" + string(t1_pickup_ms)
+            + ") exceeds tune duration (" + string(t1_tune_end_ms) + "). Check compiled pickup spans.";
+        return result;
     }
     var t1_measure_offset = t1_phase_ms mod t1_measure_ms;
     var t1_ends_mid_measure = (t1_measure_offset > 1.0); // allow 1ms tolerance for rounding
 
-    // Read T2 pickup metadata
+    // Read canonical T2 pickup metadata from compiled L0/L1 structure.
     var t2_meta         = _t2_struct.tune_data.tune_metadata;
-    var t2_has_pickup   = bool(t2_meta[$ "has_pickup"] ?? false);
-    var t2_pickup_units = real(t2_meta[$ "pickup_offset_units"] ?? 0);
+    var t2_compiled     = _t2_struct.tune_data[$ "compiled"] ?? {};
+    var t2_structure    = t2_compiled[$ "structure"] ?? {};
+    var t2_grid         = t2_compiled[$ "beat_grid"] ?? {};
+    var t2_measures     = t2_structure[$ "measures"] ?? [];
+    var t2_has_pickup   = is_array(t2_measures) && array_length(t2_measures) > 0
+        && string(t2_measures[0][$ "pickup_role"] ?? "") == "pickup_head";
+    var t2_pickup_units = t2_has_pickup
+        ? max(0, real(t2_measures[0][$ "end_units"] ?? 0) - real(t2_measures[0][$ "start_units"] ?? 0))
+        : 0;
 
     // ── Case 1 / 2: T2 has no pickup ──
     if (!t2_has_pickup || t2_pickup_units <= 0) {
@@ -1190,12 +1275,10 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     // Roll by one T2 measure if hold < 0; clamp to 0 if ≈ 0.
     // This ensures T2's pickup fills the gap up to the next downbeat.
     var c4_remaining_in_t1_measure = t1_measure_ms - t1_measure_offset;
-    var t2_units_per_measure = real(t2_meta[$ "units_per_measure"] ?? 0);
+    var t2_units_per_measure = real(t2_grid[$ "units_per_measure"] ?? 0);
     if (t2_units_per_measure <= 0) {
-        // Fallback for legacy/partial metadata: derive from denominator and beats-per-measure.
-        // units_per_measure = beats_per_measure * (8 / denom) for unit-note default 1/8 pipeline.
-        var t2_denom = (array_length(t2_parts) >= 2) ? real(t2_parts[1]) : 4;
-        t2_units_per_measure = t2_beats_per_meas * (8 / max(1, t2_denom));
+        result.error = "scr_set_compute_boundary_lead_in: compiled T2 beat grid has no units_per_measure.";
+        return result;
     }
 
     var t2_pickup_beats = (t2_units_per_measure > 0)
@@ -1229,6 +1312,21 @@ function scr_set_max_event_time(_events) {
         if (t > mx) mx = t;
     }
     return mx;
+}
+
+/// @function scr_set_stamp_empty_run_ref(_events, _segment_index)
+/// @description Stamp non-grid accompaniment (metronome clicks, count-in, gap, boundary lead-in)
+///              with the explicit empty run ref (contract §2.2, invariant 9) so downstream
+///              scoring/replay never mistakes a click for a scored grid reference.
+/// @param {array} _events         Event array to mutate in place
+/// @param {real}  _segment_index  Owning segment index, or -1 for a spacer between segments
+/// @returns {undefined}
+function scr_set_stamp_empty_run_ref(_events, _segment_index) {
+    var _ref = tune_uid_run_ref_empty(_segment_index, 0);
+    var n = array_length(_events);
+    for (var i = 0; i < n; i++) {
+        if (is_struct(_events[i])) _events[i][$ "run_ref"] = _ref;
+    }
 }
 
 /// @function scr_set_offset_and_append(_dest, _src, _offset_ms)

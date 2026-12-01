@@ -6,6 +6,8 @@ if (variable_instance_exists(id, "ui_name")) {
 	_ui_name_value = string(variable_instance_get(id, "ui_name"));
 }
 
+if (!ui_window_input_allowed(id)) exit;
+
 // --- judge_list_canvas scroll ---
 if (_ui_name_value == "judge_list_canvas") {
 	if (room_get_name(room) != "Room_main_menu") exit;

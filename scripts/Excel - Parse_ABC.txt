@@ -3277,6 +3277,8 @@ NextGroupPartRow:
     Dim channel As Long
     For channel = 2 To 5
         Dim voiceBody As String
+        Dim voiceName As String
+        voiceName = ResolveScoreGroupPartVoice(channel)
         Select Case channel
             Case 2
                 voiceBody = bodyPart2
@@ -3316,6 +3318,7 @@ NextGroupPartRow:
         firstGroup = False
         json = json & "    {" & vbCrLf
         json = json & "      ""group"": """ & EscapeJSON(groupName) & """," & vbCrLf
+        json = json & "      ""part_voice"": """ & EscapeJSON(voiceName) & """," & vbCrLf
         json = json & "      ""part_channel"": " & CStr(channel) & "," & vbCrLf
         json = json & "      ""part_label"": ""P" & CStr(channel - 1) & """," & vbCrLf
         json = json & "      ""subdir"": """ & EscapeJSON(groupName) & """" & vbCrLf
@@ -3328,15 +3331,30 @@ NextGroupChannel:
     BuildScoreImageGroupsJSON = json
 End Function
 
+Private Function ResolveScoreGroupPartVoice(ByVal channel As Long) As String
+    Select Case channel
+        Case 2
+            ResolveScoreGroupPartVoice = "pipes_melody"
+        Case 3
+            ResolveScoreGroupPartVoice = "pipes_harmony1"
+        Case 4
+            ResolveScoreGroupPartVoice = "pipes_harmony2"
+        Case 5
+            ResolveScoreGroupPartVoice = "pipes_harmony3"
+        Case Else
+            ResolveScoreGroupPartVoice = ""
+    End Select
+End Function
+
 Private Function ResolveScoreGroupPartChannel(ByVal partType As String) As Long
     Select Case LCase$(Trim$(partType))
-        Case "melody"
-            ResolveScoreGroupPartChannel = 0
-        Case "harmony1"
+        Case "melody", "pipes_melody"
+            ResolveScoreGroupPartChannel = 2
+        Case "harmony1", "pipes_harmony1"
             ResolveScoreGroupPartChannel = 3
-        Case "harmony2"
+        Case "harmony2", "pipes_harmony2"
             ResolveScoreGroupPartChannel = 4
-        Case "harmony3"
+        Case "harmony3", "pipes_harmony3"
             ResolveScoreGroupPartChannel = 5
         Case Else
             ResolveScoreGroupPartChannel = 0

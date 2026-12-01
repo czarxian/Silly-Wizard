@@ -47,7 +47,9 @@ flowchart TD
 
 ### 1. Configuration
 
-`obj_game_viz` enables lightweight summary sampling by default through `global.RT_BUDGET_DIAG_ENABLED`. Long-form file logging and Output-window logging remain disabled. This keeps the compact post-play report available without enabling the heavier diagnostic channels.
+`obj_game_viz` enables summary sampling by default through `global.RT_BUDGET_DIAG_ENABLED`. `global.PERF_DIAG_FILE_LOG_ENABLED` defaults to false: performance diagnostic files, active-play shared diagnostic files, active-play score-lane debug files, and play-start session markers are skipped before filesystem access or rotation checks. Output-window logging is controlled separately. Startup markers and non-playback BPM/calibration diagnostics retain their existing behavior.
+
+The file gate does not disable in-memory metrics or the post-play `run_summaries.jsonl` ledger. The settings Logs control enables its diagnostic channels but does not override the file gate. Periodic legacy diagnostic summaries can still sort and format samples even when file output is disabled.
 
 The default scheduler-focused configuration records:
 

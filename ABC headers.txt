@@ -1,0 +1,11 @@
+ABC headers
+THese are the headers required for Prepared ABC
+
+X:reference number
+T:title
+M:meter
+L:unit (default note length)
+R:rhythm
+C:composer
+Q:tempo (default)
+K:key

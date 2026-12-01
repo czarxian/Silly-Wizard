@@ -1,7 +1,14 @@
-# Excel VBA Pipeline Map
+# Excel VBA Pipeline Map (Historical)
 
-Reference document for the three VBA modules in `Silly Wizard Work.xlsm`.
-Workspace copies of the VBA source are in `scripts/Excel - *.txt` (read-only mirrors; actual code lives in the workbook).
+The Excel/VBA tune-authoring and performance-analysis workflow is retired. The
+module descriptions and paths below are historical reference, not current
+operating instructions. The `modTuneExport` and `modTuneLoader` source mirrors
+were intentionally removed; the remaining `modParseABC` mirror is not maintained
+as an active pipeline.
+
+The only Excel-related resource still in use is the Embellishment Library. Its
+packaged CSV seed is [datafiles/data/library/Embellishment Library.csv](<datafiles/data/library/Embellishment Library.csv>).
+For the current tune pipeline, see [WORKSPACE_MAP.md](WORKSPACE_MAP.md).
 
 ---
 
@@ -35,11 +42,11 @@ ABC notation text
       └──► BuildMelodyMatchingSheet()
 ```
 
-GameMaker reads `.json` files from `datafiles/` at runtime via `scr_tune_load_json`.
+Historically, GameMaker read exported `.json` files via `scr_tune_load_json`.
 
 ---
 
-## 2. Normal Run Sequence
+## 2. Historical Run Sequence
 
 ### Authoring a new tune (or updating ABC)
 1. Open or create the tune sheet in the workbook.
@@ -61,7 +68,7 @@ GameMaker reads `.json` files from `datafiles/` at runtime via `scr_tune_load_js
 
 ## 3. Module: `modParseABC`
 
-**Source:** `scripts/Excel - Parse_ABC.txt` (2 178 lines)
+**Historical source mirror:** `scripts/Excel - Parse_ABC.txt` (retained, not maintained as an active pipeline).
 
 ### 3.1 Public entry points
 
@@ -150,7 +157,7 @@ Header row: **50**. First data row: **51**.
 
 ## 4. Module: `modTuneExport`
 
-**Source:** `scripts/Excel - TuneExport.txt` (771 lines)
+**Historical source mirror:** `scripts/Excel - TuneExport.txt` (intentionally removed).
 
 ### 4.1 Public entry points
 
@@ -171,13 +178,13 @@ Header row: **50**. First data row: **51**.
 Const PERFORMANCE_ROOT = "C:\Users\xian\AppData\Local\Silly_Wizard\datafiles\performances"
 ```
 
-Set this constant if the performances folder is moved.
+This historical path is not current runtime configuration.
 
 ---
 
 ## 5. Module: `modTuneLoader`
 
-**Source:** `scripts/Excel - Performance_Analysis.txt` (1 825 lines)
+**Historical source mirror:** `scripts/Excel - Performance_Analysis.txt` (intentionally removed).
 
 ### 5.1 Public entry points
 
@@ -275,4 +282,4 @@ Typical settings stored here:
 - Master workbook path
 - Default tune folder
 
-To add a new config value: add a row to the VBA Setup sheet in the workbook; no code change needed.
+These settings describe the retired workflow and are not current project configuration.

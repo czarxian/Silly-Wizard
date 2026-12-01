@@ -24,21 +24,49 @@ function tune_compiled_create_empty(_tune_uid = "") {
 	};
 }
 
-/// @function tune_compile_context(_abc_text, _tune_config, _tune_uid)
+/// @function tune_compile_context(_abc_text, _tune_config, _tune_uid, _output_prefix)
 /// @description Build the mutable context threaded through every compile stage.
-/// @param {string} _abc_text     ABC source text
-/// @param {struct} _tune_config  Resolved tune configuration
-/// @param {string} [_tune_uid]   Stable tune identity
-/// @returns {struct}  {abc_text, config, compiled, diagnostics, tokens}
-function tune_compile_context(_abc_text, _tune_config, _tune_uid = "") {
+/// @param {string} _abc_text      ABC source text
+/// @param {struct} _tune_config   Resolved tune configuration
+/// @param {string} [_tune_uid]    Stable tune identity
+/// @param {string} [_output_prefix] Level-file path prefix with no extension, e.g.
+///                                <dir>compiled/<stem>; when non-empty each stage writes its
+///                                own Level file (§3, §8) as it produces that layer
+/// @returns {struct}  {abc_text, config, compiled, diagnostics, tokens, output_prefix}
+function tune_compile_context(_abc_text, _tune_config, _tune_uid = "", _output_prefix = "") {
 	return {
 		abc_text: string(_abc_text),
 		config: is_struct(_tune_config) ? _tune_config : {},
 		compiled: tune_compiled_create_empty(_tune_uid),
 		diagnostics: tune_diagnostics_create(),
 		parsed: undefined,
-		tokens: []
+		tokens: [],
+		output_prefix: string(_output_prefix)
 	};
+}
+
+/// @function tune_compile_write_level_file(_ctx, _suffix, _doc)
+/// @description Write one Level file when the context names an output prefix; a no-op
+///              otherwise (e.g. validation-only compiles in tests).
+/// @param {struct} _ctx     Compile context
+/// @param {string} _suffix  Level suffix, e.g. "structure.json"
+/// @param {struct} _doc     Document containing only that layer's data
+/// @returns {undefined}
+/// @writes <output_prefix>.<suffix> when _ctx.output_prefix is set
+function tune_compile_write_level_file(_ctx, _suffix, _doc) {
+	var _prefix = _ctx[$ "output_prefix"];
+	if (string(_prefix) == "") return;
+
+	var _path = string(_prefix) + "." + _suffix;
+	if (!scr_path_ensure_parent_dir(_path)) {
+		tune_diagnostics_add(_ctx[$ "diagnostics"], TUNE_DIAG_WARNING, "level_file_directory_failed",
+			"Could not create directory for Level file " + _path + ".");
+		return;
+	}
+	if (!tune_author_write_text(_path, json_stringify(_doc))) {
+		tune_diagnostics_add(_ctx[$ "diagnostics"], TUNE_DIAG_WARNING, "level_file_write_failed",
+			"Could not write Level file " + _path + ".");
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -63,7 +91,10 @@ function tune_compile_stage_parse_abc(_ctx) {
 	_compiled[$ "composer"] = string(_headers[$ "c"] ?? "");
 	_compiled[$ "rhythm_type"] = string(_headers[$ "r"] ?? "");
 	_compiled[$ "unit_note_length"] = string(_consts[$ "unit_note_length"]);
-	_compiled[$ "tempo_default"] = real(_headers[$ "q"] ?? 0);
+
+	var _tempo = abc_parse_tempo(_headers[$ "q"] ?? "");
+	_compiled[$ "tempo_default"] = _tempo[$ "bpm"];
+	_compiled[$ "tempo_beat_unit_fraction"] = _tempo[$ "beat_unit_fraction"];
 
 	var _voices = _parsed[$ "voices"];
 	var _names = [];
@@ -156,8 +187,97 @@ function tune_compile_stage_build_structure(_ctx) {
 	var _compiled = _ctx[$ "compiled"];
 	_compiled[$ "structure"] = {
 		parts: [{ part_id: "1", measure_count: array_length(_measures) }],
-		measures: _measures
+		measures: _measures,
+		bars: tune_structure_bar_spans(_events, _voices[0].phase, _measures,
+			_consts[$ "units_per_measure"])
 	};
+
+	tune_compile_write_level_file(_ctx, "structure.json", {
+		schema_version: TUNE_PIPELINE_SCHEMA_VERSION,
+		tune_uid: _compiled[$ "tune_uid"],
+		meter: _compiled[$ "meter"],
+		voices: _compiled[$ "voices"],
+		structure: _compiled[$ "structure"]
+	});
+}
+
+/// @function tune_structure_bar_spans(_events, _phase, _measures, _units_per_measure)
+/// @description Build the bar-faithful score-alignment layer: one span per written ABC bar,
+///              including the pickup fragments that `measures[]` merges into their host measure.
+///              Score rendering aligns to this list (the engraver emits one image per ABC bar of
+///              the same prepared.abc); playback and scoring identity stay on `measures[]`, so
+///              nothing here re-keys an event UID.
+/// @param {array}  _events             Flat parsed events for the reference voice
+/// @param {struct} _phase              Bar phase map: downbeats and effective measure length
+/// @param {array}  _measures           Built L0 measures, used to attach each bar to its owner
+/// @param {real}   _units_per_measure  Fallback when the phase map reports no effective length
+/// @returns {array}  Bars in written order, index-aligned to the engraver's image list
+function tune_structure_bar_spans(_events, _phase, _measures, _units_per_measure) {
+	var _eps = 0.0001;
+	var _effective = is_struct(_phase) ? real(_phase[$ "effective_measure_units"] ?? 0) : 0;
+	if (_effective <= 0) _effective = _units_per_measure;
+
+	var _total_units = 0;
+	for (var _i = 0; _i < array_length(_measures); _i++) {
+		_total_units = max(_total_units, real(_measures[_i][$ "end_units"] ?? 0));
+	}
+	if (_total_units <= 0) return [];
+
+	// Bar lines carry the running unit total, so they are the written bar boundaries. A line break
+	// commonly writes the same boundary twice ("...|" then "|..."), hence the duplicate check.
+	var _bounds = [0];
+	for (var _i = 0; _i < array_length(_events); _i++) {
+		var _e = _events[_i];
+		if (_e.type != "structure") continue;
+		if (string(_e[$ "structure"] ?? "") != "bar") continue;
+
+		var _u = real(_e.total_units);
+		if (_u <= _eps || _u >= _total_units - _eps) continue;
+		if (abs(_u - _bounds[array_length(_bounds) - 1]) <= _eps) continue;
+		array_push(_bounds, _u);
+	}
+	array_push(_bounds, _total_units);
+
+	var _downbeats = is_struct(_phase) ? _phase[$ "downbeats"] : [];
+	if (!is_array(_downbeats)) _downbeats = [];
+
+	var _bars = [];
+	for (var _b = 0; _b + 1 < array_length(_bounds); _b++) {
+		var _start = _bounds[_b];
+		var _end = _bounds[_b + 1];
+		var _duration = _end - _start;
+		if (_duration <= _eps) continue;
+
+		var _on_downbeat = false;
+		for (var _d = 0; _d < array_length(_downbeats); _d++) {
+			if (abs(real(_downbeats[_d]) - _start) <= _eps) { _on_downbeat = true; break; }
+		}
+
+		// A short bar starting on a downbeat completes an earlier pickup; a short bar starting
+		// off the downbeat is itself a pickup into the next measure.
+		var _role = "full";
+		if (_duration < _effective - _eps) _role = _on_downbeat ? "complement" : "pickup";
+
+		var _owner = "";
+		for (var _m = 0; _m < array_length(_measures); _m++) {
+			var _mm = _measures[_m];
+			if (_start >= real(_mm[$ "start_units"]) - _eps && _start < real(_mm[$ "end_units"]) - _eps) {
+				_owner = string(_mm[$ "measure_uid"]);
+				break;
+			}
+		}
+
+		array_push(_bars, {
+			bar_index: array_length(_bars),
+			start_units: _start,
+			end_units: _end,
+			duration_units: _duration,
+			role: _role,
+			is_pickup: (_role == "pickup"),
+			measure_uid: _owner
+		});
+	}
+	return _bars;
 }
 
 /// @function tune_compile_stage_build_beat_grid(_ctx)
@@ -194,6 +314,12 @@ function tune_compile_stage_build_beat_grid(_ctx) {
 		units_per_measure: _consts[$ "units_per_measure"],
 		beats: _beats
 	};
+
+	tune_compile_write_level_file(_ctx, "beatgrid.json", {
+		schema_version: TUNE_PIPELINE_SCHEMA_VERSION,
+		tune_uid: _compiled[$ "tune_uid"],
+		beat_grid: _compiled[$ "beat_grid"]
+	});
 }
 
 /// @function tune_compile_stage_build_events(_ctx)
@@ -223,8 +349,13 @@ function tune_compile_stage_build_events(_ctx) {
 			var _e = _events[_i];
 
 			if (_e.type == "embellishment") {
+				var _voice_family = embellishment_voice_canonical(_name);
+				if (_voice_family == "none") continue;
 				var _pattern = string_replace_all(string_replace_all(_e.emb_literal, "{", ""), "}", "");
-				array_push(_pending, { pattern: _pattern, anchor: 1 });
+				var _prior_note = "";
+				if (array_length(_list) > 0) _prior_note = string(_list[array_length(_list) - 1][$ "letter"] ?? "");
+				array_push(_pending, { pattern: _pattern, anchor: 1, prior_note: _prior_note,
+					voice: _voice_family });
 				continue;
 			}
 			if (_e.type != "note") continue;
@@ -245,6 +376,9 @@ function tune_compile_stage_build_events(_ctx) {
 				letter: _e.letter,
 				written_units: _e.written,
 				total_units: _e.total_units,
+				is_dotted: bool(_e[$ "is_dotted"] ?? false),
+				beamed_to_next: bool(_e[$ "beamed_to_next"] ?? false),
+				beamed_from_prev: bool(_e[$ "beamed_from_prev"] ?? false),
 				has_ornament: (array_length(_pending) > 0),
 				attachments: _pending
 			};
@@ -285,13 +419,22 @@ function tune_compile_stage_build_events(_ctx) {
 	}
 
 	_ctx[$ "compiled"][$ "events"] = _out;
+
+	tune_compile_write_level_file(_ctx, "events.json", {
+		schema_version: TUNE_PIPELINE_SCHEMA_VERSION,
+		tune_uid: _ctx[$ "compiled"][$ "tune_uid"],
+		events: _out
+	});
 }
 
 /// @function tune_compile_stage_attach_annotations(_ctx)
-/// @description Stage 6: attach L4 from tune meta and report re-keyed targets. Not yet implemented.
+/// @description Stage 6: attach L4 from compile config; target resolution is enforced by validation.
 /// @param {struct} _ctx  Compile context
 /// @returns {undefined}
-function tune_compile_stage_attach_annotations(_ctx) { }
+function tune_compile_stage_attach_annotations(_ctx) {
+	var _annotations = _ctx[$ "config"][$ "annotations"];
+	_ctx[$ "compiled"][$ "annotations"] = is_array(_annotations) ? _annotations : [];
+}
 
 /// @function tune_compile_stage_stamp_provenance(_ctx)
 /// @description Stage 7: stamp provenance onto the compiled tune.
@@ -300,6 +443,11 @@ function tune_compile_stage_attach_annotations(_ctx) { }
 function tune_compile_stage_stamp_provenance(_ctx) {
 	var _compiled = _ctx[$ "compiled"];
 	_compiled[$ "provenance"] = tune_provenance_create(_ctx[$ "abc_text"], _ctx[$ "config"]);
+
+	tune_compile_write_level_file(_ctx, "provenance.json", {
+		tune_uid: _compiled[$ "tune_uid"],
+		provenance: _compiled[$ "provenance"]
+	});
 }
 
 /// @function tune_compile_stages()
@@ -317,19 +465,24 @@ function tune_compile_stages() {
 	];
 }
 
-/// @function tune_compile(_abc_text, _tune_config, _tune_uid)
-/// @description Run the compile stage list. Pure: same inputs produce the same layers.
-///              Never runs during active playback — see contract invariant 13.
+/// @function tune_compile(_abc_text, _tune_config, _tune_uid, _output_prefix)
+/// @description Run the compile stage list. Pure with respect to the returned layers: same
+///              inputs produce identical layers regardless of `_output_prefix`. Never runs
+///              during active playback — see contract invariant 13.
 /// @param {string} _abc_text     ABC source text
 /// @param {struct} _tune_config  Resolved tune configuration
 /// @param {string} [_tune_uid]   Stable tune identity
+/// @param {string} [_output_prefix] Level-file path prefix with no extension, matching the
+///                                <Tune>.compiled.json stem; when non-empty, each stage writes
+///                                its Level file (§3, §8) alongside the combined compiled cache
 /// @returns {struct}  {compiled, diagnostics, ok}
 /// @reads   none
-/// @writes  none
+/// @writes  <output_prefix>.{structure,beatgrid,events,provenance}.json when `_output_prefix`
+///          is given
 /// @objects none
-/// @callers not yet wired; will be called from tune load
-function tune_compile(_abc_text, _tune_config, _tune_uid = "") {
-	var _ctx = tune_compile_context(_abc_text, _tune_config, _tune_uid);
+/// @callers tune_author_create_from_abc, scr_tune_load_manifest_struct
+function tune_compile(_abc_text, _tune_config, _tune_uid = "", _output_prefix = "") {
+	var _ctx = tune_compile_context(_abc_text, _tune_config, _tune_uid, _output_prefix);
 	var _diagnostics = _ctx[$ "diagnostics"];
 	var _stages = tune_compile_stages();
 
@@ -383,7 +536,8 @@ function tune_compiled_voice_map(_compiled, _voice) {
 /// @returns {bool} True for bagpipe voices, false for backing voices
 function tune_voice_is_bagpipe(_voice) {
 	var _name = string_lower(string(_voice));
-	return string_pos("pipes_", _name) == 1
+	return _name == "pipes"
+		|| string_pos("pipes_", _name) == 1
 		|| _name == "melody"
 		|| _name == "harmony1"
 		|| _name == "harmony2"
@@ -467,14 +621,9 @@ function tune_rhythm_registry_load() {
 		grouping_profiles: [],
 		defaults: { pointing_id: "written", pulse_by_meter: {} }
 	};
-	var _paths = [
-		scr_data_paths_get_content_root() + "config/rhythm_rules.json",
-		working_directory + "datafiles/config/rhythm_rules.json",
-		"datafiles/config/rhythm_rules.json"
-	];
-	for (var _i = 0; _i < array_length(_paths); _i++) {
-		if (!file_exists(_paths[_i])) continue;
-		var _loaded = scr_tune_parse_json_file(_paths[_i]);
+	var _path = scr_path("library") + "rhythm_rules.json";
+	if (file_exists(_path)) {
+		var _loaded = scr_tune_parse_json_file(_path);
 		if (is_struct(_loaded)) return _loaded;
 	}
 	return _fallback;
@@ -639,13 +788,44 @@ function run_build_stage_resolve_config(_ctx) {
 		unit_ms: (60000 / _quarter_bpm) * _unit_multiplier,
 		base_midi: real(_config[$ "base_midi"] ?? 55),
 		default_channel: real(_config[$ "default_channel"] ?? 2),
-		gracenote_override_ms: real(_config[$ "gracenote_override_ms"] ?? 0)
+		gracenote_override_ms: real(_config[$ "gracenote_override_ms"] ?? 0),
+		swing_mult: max(0, real(_config[$ "swing_mult"] ?? _config[$ "swing"] ?? 0)),
+		// Run-ref identity (§2.2): 0 for single-tune playback; sets pass their segment index.
+		// Iteration is always stamped 0 here — the scheduler folds in the actual loop pass via
+		// tune_uid_run_ref_with_iteration() once one is known.
+		segment_index: real(_config[$ "segment_index"] ?? 0),
+		run_iteration: real(_config[$ "iteration"] ?? 0)
 	};
 	var _registry = tune_rhythm_registry_load();
 	var _rhythm = tune_rhythm_resolve(_registry, _meter, _config);
 	_resolved[$ "rhythm"] = _rhythm;
 	_ctx[$ "resolved"] = _resolved;
 }
+
+/// @function run_build_single_config(_authored, _settings)
+/// @description Build the shared single-tune music configuration without changing runtime settings.
+/// @param {struct} _authored Manifest-authored musical profiles.
+/// @param {struct} _settings Resolved BPM, swing and grace values.
+/// @returns {struct} Configuration for run_build.
+/// @reads function parameters
+/// @writes none
+/// @objects none
+/// @callers scr_button_prepare_single_tune_playback_events, scr_tune_workbench_preview_play
+function run_build_single_config(_authored, _settings) {
+	if (!is_struct(_authored)) _authored = {};
+	return {
+		bpm: real(_settings[$ "bpm"] ?? 120),
+		swing_mult: real(_settings[$ "swing_mult"] ?? 0),
+		base_midi: 55,
+		default_channel: 2,
+		gracenote_override_ms: real(_settings[$ "gracenote_override_ms"] ?? 0),
+		pointing_id: string(_authored[$ "pointing_id"] ?? "written"),
+		pulse_id: string(_authored[$ "pulse_id"] ?? _authored[$ "pulse_profile_id"] ?? ""),
+		grouping_id: string(_authored[$ "grouping_id"] ?? ""),
+		embellishment_variant_set: string(_authored[$ "embellishment_variant_set"] ?? "")
+	};
+}
+
 
 /// @function run_build_stage_apply_rhythm_rules(_ctx)
 /// @description Stage 2: apply unit-space rhythm rules. The initial rule is identity.
@@ -670,24 +850,123 @@ function run_build_stage_apply_rhythm_rules(_ctx) {
 		var _map = variable_struct_get(_voice_maps, _name);
 		variable_struct_set(_working_events, _name, _map[$ "events"]);
 	}
+	var _swing_mult = real(_ctx[$ "resolved"][$ "swing_mult"] ?? 0);
+	if (_swing_mult > 0) {
+		for (var _swing_index = 0; _swing_index < array_length(_voice_names); _swing_index++) {
+			var _swing_name = _voice_names[_swing_index];
+			variable_struct_set(_working_events, _swing_name,
+				run_build_apply_swing(variable_struct_get(_working_events, _swing_name), _ctx[$ "resolved"]));
+		}
+	}
 	_ctx[$ "unit_events"] = _working_events;
 	_ctx[$ "resolved_pointing_id"] = _rhythm[$ "pointing_id"];
 	_ctx[$ "resolved_pulse_id"] = _rhythm[$ "pulse_id"];
 }
 
+/// @function run_build_apply_swing(_events, _resolved)
+/// @description Apply the active swing multiplier to explicit broken-rhythm pairs in unit space.
+/// @param {array} _events Voice events from compiled L2.
+/// @param {struct} _resolved Resolved run timing/configuration.
+/// @returns {array} Independent swing-adjusted event copies.
+function run_build_apply_swing(_events, _resolved) {
+	var _out = array_create(array_length(_events));
+	for (var _copy_index = 0; _copy_index < array_length(_events); _copy_index++) {
+		_out[_copy_index] = variable_clone(_events[_copy_index]);
+	}
+
+	var _swing_mult = real(_resolved[$ "swing_mult"] ?? 0);
+	var _unit_ms = max(0.0001, real(_resolved[$ "unit_ms"] ?? 1));
+	var _grace_ms = real(_resolved[$ "gracenote_override_ms"] ?? 0);
+	if (_grace_ms <= 0 && variable_global_exists("EMBELLISHMENT_CONFIG")
+		&& is_struct(global.EMBELLISHMENT_CONFIG)) {
+		var _emb_cfg = global.EMBELLISHMENT_CONFIG;
+		var _reference_bpm = real(_emb_cfg[$ "reference_bpm"] ?? 84);
+		var _base_ms = real(_emb_cfg[$ "gracenote_unit_ms_base"] ?? 35);
+		var _bpm_scale = real(_emb_cfg[$ "bpm_scaling_factor"] ?? 0);
+		var _bpm = real(_resolved[$ "bpm"] ?? _reference_bpm);
+		_grace_ms = clamp(_base_ms + ((_bpm - _reference_bpm) * _bpm_scale),
+			real(_emb_cfg[$ "min_gracenote_ms"] ?? 1),
+			real(_emb_cfg[$ "max_gracenote_ms"] ?? _base_ms));
+	}
+	var _grace_units = max(0, _grace_ms / _unit_ms);
+
+	for (var _pair_index = 0; _pair_index + 1 < array_length(_out); _pair_index++) {
+		var _first = _out[_pair_index];
+		var _second = _out[_pair_index + 1];
+		var _pair_uid = string(_first[$ "broken_pair_uid"] ?? "");
+		var _explicit_pair = _pair_uid != ""
+			&& string(_second[$ "broken_pair_uid"] ?? "") == _pair_uid;
+		if (!_explicit_pair) {
+			var _same_measure = string(_first[$ "measure_uid"] ?? "") == string(_second[$ "measure_uid"] ?? "");
+			var _first_written = real(_first[$ "written_units"] ?? 0);
+			var _second_written = real(_second[$ "written_units"] ?? 0);
+			var _is_dotcut = _first_written > 0 && _second_written > 0
+				&& abs((_first_written / _second_written) - 3) <= 0.0001;
+			var _is_cutdot = _first_written > 0 && _second_written > 0
+				&& abs((_second_written / _first_written) - 3) <= 0.0001;
+			var _is_dotted_pair = bool(_first[$ "is_dotted"] ?? false)
+				|| bool(_second[$ "is_dotted"] ?? false);
+			var _is_beamed_pair = bool(_first[$ "beamed_to_next"] ?? false)
+				&& bool(_second[$ "beamed_from_prev"] ?? false);
+			if (!_same_measure || (!_is_dotcut && !_is_cutdot)
+				|| !_is_dotted_pair || !_is_beamed_pair) continue;
+			_pair_uid = string(_first[$ "event_uid"] ?? "") + "/swing";
+		}
+
+		var _first_voice = string(_first[$ "voice"] ?? "");
+		var _second_voice = string(_second[$ "voice"] ?? "");
+		if (_first_voice != "" && _second_voice != "" && _first_voice != _second_voice) continue;
+
+		var _pair_total = real(_first[$ "broken_pair_total_units"] ?? 0);
+		if (_pair_total <= 0) _pair_total = real(_first[$ "written_units"] ?? 0) + real(_second[$ "written_units"] ?? 0);
+		var _cut_units = clamp(_swing_mult * _grace_units, 0, max(0, _pair_total - 0.0001));
+		var _first_units = ((_explicit_pair && string(_first[$ "broken_role"] ?? "") == "long")
+			|| (!_explicit_pair && real(_first[$ "written_units"] ?? 0) > real(_second[$ "written_units"] ?? 0)))
+			? (_pair_total - _cut_units) : _cut_units;
+		var _second_units = _pair_total - _first_units;
+		variable_struct_set(_first, "written_units", _first_units);
+		variable_struct_set(_second, "written_units", _second_units);
+		variable_struct_set(_second, "total_units", real(_first[$ "total_units"] ?? 0) + _first_units);
+		_out[_pair_index] = _first;
+		_out[_pair_index + 1] = _second;
+		_pair_index += 1;
+	}
+	return _out;
+}
+
 /// @function run_build_stage_compose_performance(_ctx)
-/// @description Stage 3: flatten the compiled voice streams into one performance input.
+/// @description Stage 3: apply half-open head/tail cuts in unit space and flatten voice streams.
 /// @param {struct} _ctx  Run context
 /// @returns {undefined}
 function run_build_stage_compose_performance(_ctx) {
 	var _voices = _ctx[$ "unit_events"];
+	var _compiled = _ctx[$ "compiled"];
+	var _config = _ctx[$ "config"];
+	var _grid = _compiled[$ "beat_grid"];
+	var _units_per_beat = real(_grid[$ "units_per_beat"] ?? 1);
+	var _measures = _compiled[$ "structure"][$ "measures"];
+	var _total_units = 0;
+	for (var _m = 0; _m < array_length(_measures); _m++) {
+		_total_units = max(_total_units, real(_measures[_m][$ "end_units"] ?? 0));
+	}
+	var _start_units = max(0, real(_config[$ "head_cut_beats"] ?? 0) * _units_per_beat);
+	var _end_units = max(_start_units, _total_units
+		- max(0, real(_config[$ "tail_cut_beats"] ?? 0) * _units_per_beat));
+	_ctx[$ "performance_start_units"] = _start_units;
+	_ctx[$ "performance_end_units"] = _end_units;
 	var _flat = [];
 	var _names = variable_struct_get_names(_voices);
 	for (var _v = 0; _v < array_length(_names); _v++) {
 		var _voice = _names[_v];
 		var _list = variable_struct_get(_voices, _voice);
 		for (var _i = 0; _i < array_length(_list); _i++) {
-			array_push(_flat, { voice: _voice, event: _list[_i] });
+			var _event = _list[_i];
+			var _event_start = real(_event[$ "total_units"]);
+			if (_event_start < _start_units || _event_start >= _end_units) continue;
+			var _copy = variable_clone(_event);
+			_copy[$ "total_units"] = _event_start - _start_units;
+			_copy[$ "written_units"] = min(real(_copy[$ "written_units"]), _end_units - _event_start);
+			array_push(_flat, { voice: _voice, event: _copy });
 		}
 	}
 	_ctx[$ "composed"] = _flat;
@@ -703,14 +982,18 @@ function run_build_stage_project_to_ms(_ctx) {
 	var _pulse = _resolved[$ "rhythm"][$ "pulse"];
 	var _out = [];
 	var _composed = _ctx[$ "composed"];
+	var _source_start_units = real(_ctx[$ "performance_start_units"] ?? 0);
+	var _source_start_ms = run_build_warp_units(_compiled, _pulse, _source_start_units) * _resolved[$ "unit_ms"];
 	for (var _i = 0; _i < array_length(_composed); _i++) {
 		var _row = _composed[_i];
 		var _voice = string(_row[$ "voice"]);
 		var _event = _row[$ "event"];
 		var _start_units = real(_event[$ "total_units"]);
 		var _end_units = _start_units + real(_event[$ "written_units"]);
-		var _start_ms = run_build_warp_units(_compiled, _pulse, _start_units) * _resolved[$ "unit_ms"];
-		var _end_ms = run_build_warp_units(_compiled, _pulse, _end_units) * _resolved[$ "unit_ms"];
+		var _absolute_start_units = _start_units + _source_start_units;
+		var _absolute_end_units = _end_units + _source_start_units;
+		var _start_ms = run_build_warp_units(_compiled, _pulse, _absolute_start_units) * _resolved[$ "unit_ms"] - _source_start_ms;
+		var _end_ms = run_build_warp_units(_compiled, _pulse, _absolute_end_units) * _resolved[$ "unit_ms"] - _source_start_ms;
 		var _duration_ms = max(_end_ms - _start_ms, 1);
 		var _channel = run_build_voice_channel(_voice, _resolved[$ "default_channel"]);
 		var _parsed = tune_uid_parse_event(_event[$ "event_uid"]);
@@ -720,18 +1003,41 @@ function run_build_stage_project_to_ms(_ctx) {
 		var _note = tune_note_letter_to_midi(_event[$ "letter"], _resolved[$ "base_midi"]);
 		var _event_uid = string(_event[$ "event_uid"]);
 		var _event_id = _i + 1;
+		var _run_ref = tune_uid_run_ref(_resolved[$ "segment_index"], _resolved[$ "run_iteration"], _event_uid);
 		array_push(_out, {
 			time: _start_ms, type: "note_on", note: _note, velocity: 80,
 			channel: _channel, part: _channel - 1, measure: _measure, beat: _beat,
 			beat_fraction: _division, is_embellishment: false, event_id: _event_id,
-			event_uid: _event_uid, voice: _voice, attachments: _event[$ "attachments"]
+			event_uid: _event_uid, run_ref: _run_ref, voice: _voice, attachments: _event[$ "attachments"]
 		});
 		array_push(_out, {
 			time: _start_ms + _duration_ms, type: "note_off", note: _note, velocity: 0,
 			channel: _channel, part: _channel - 1, measure: _measure, beat: _beat,
 			beat_fraction: _division, is_embellishment: false, event_id: _event_id,
-			event_uid: _event_uid, voice: _voice
+			event_uid: _event_uid, run_ref: _run_ref, voice: _voice
 		});
+	}
+
+	var _beats = _compiled[$ "beat_grid"][$ "beats"];
+	var _source_end_units = real(_ctx[$ "performance_end_units"] ?? 0);
+	var _marker_id = array_length(_out) + 1;
+	for (var _b = 0; _b < array_length(_beats); _b++) {
+		var _beat = _beats[_b];
+		var _beat_units = real(_beat[$ "units_from_start"]);
+		if (_beat_units < _source_start_units || _beat_units >= _source_end_units) continue;
+		var _beat_index = real(_beat[$ "beat_index"] ?? 0);
+		var _measure_parsed = tune_uid_parse_measure(string(_beat[$ "measure_uid"] ?? ""));
+		var _measure = is_struct(_measure_parsed) ? real(_measure_parsed[$ "expanded_index"] ?? 0) : 0;
+		array_push(_out, {
+			time: run_build_warp_units(_compiled, _pulse, _beat_units) * _resolved[$ "unit_ms"] - _source_start_ms,
+			type: "marker", marker_type: (_beat_index == 1) ? "bar" : "beat",
+			measure: _measure, beat: _beat_index, beat_fraction: 0,
+			measure_uid: string(_beat[$ "measure_uid"] ?? ""),
+			beat_uid: string(_beat[$ "beat_uid"] ?? ""),
+			run_ref: tune_uid_run_ref(_resolved[$ "segment_index"], _resolved[$ "run_iteration"], string(_beat[$ "beat_uid"] ?? "")),
+			event_id: _marker_id
+		});
+		_marker_id += 1;
 	}
 	_ctx[$ "projected"] = _out;
 }
@@ -742,11 +1048,9 @@ function run_build_stage_project_to_ms(_ctx) {
 /// @param {real} _default_channel  Fallback MIDI channel
 /// @returns {real} MIDI channel
 function run_build_voice_channel(_voice, _default_channel) {
+	var _entry = voice_registry_entry_for_voice(_voice);
+	if (!is_undefined(_entry)) return _entry.channel;
 	var _name = string_lower(string(_voice));
-	if (_name == "pipes_melody") return 2;
-	if (_name == "pipes_harmony1") return 3;
-	if (_name == "pipes_harmony2") return 4;
-	if (_name == "pipes_harmony3") return 5;
 	if (_name == "snare" || _name == "drums") return 9;
 	return _default_channel;
 }
@@ -767,6 +1071,7 @@ function run_build_stage_resolve_embellishments(_ctx) {
 	var _resolved = _ctx[$ "resolved"];
 	var _extra = [];
 	var _previous_off_by_voice = {};
+	var _previous_on_by_voice = {};
 	var _component_serial = array_length(_events) + 1;
 	var _expanded_count = 0;
 	var _missing_count = 0;
@@ -776,17 +1081,22 @@ function run_build_stage_resolve_embellishments(_ctx) {
 		var _host_on = _events[_i];
 		var _host_off = _events[_i + 1];
 		if (string(_host_on[$ "type"] ?? "") != "note_on") continue;
-		var _voice = string(_host_on[$ "voice"] ?? "");
+		var _voice = embellishment_voice_canonical(_host_on[$ "voice"] ?? "");
 		var _attachments = _host_on[$ "attachments"];
-		if (!is_array(_attachments) || array_length(_attachments) == 0 || !tune_voice_is_bagpipe(_voice)) {
+		if (!is_array(_attachments) || array_length(_attachments) == 0 || _voice == "none" || !tune_voice_is_bagpipe(_voice)) {
 			variable_struct_set(_previous_off_by_voice, _voice, _host_off);
+			variable_struct_set(_previous_on_by_voice, _voice, _host_on);
 			continue;
 		}
 
 		for (var _a = 0; _a < array_length(_attachments); _a++) {
 			var _attachment = _attachments[_a];
 			var _pattern = is_struct(_attachment) ? string(_attachment[$ "pattern"] ?? "") : "";
-			var _definition = find_embellishment(global.emb_library, _pattern, string(_ctx[$ "composed"][_i div 2][$ "event"][$ "letter"]), 0, "");
+			var _prior_note = is_struct(_attachment) ? string(_attachment[$ "prior_note"] ?? "") : "";
+			var _variant_id = is_struct(_attachment) ? string(_attachment[$ "variant_id"] ?? "") : "";
+			var _definition = find_embellishment(global.emb_library, _pattern,
+				string(_ctx[$ "composed"][_i div 2][$ "event"][$ "letter"]), 0, "", _prior_note,
+				_voice, _variant_id);
 			if (!is_struct(_definition)) {
 				_missing_count += 1;
 				show_debug_message("[EMB] ERROR missing definition pattern=" + _pattern
@@ -802,12 +1112,8 @@ function run_build_stage_resolve_embellishments(_ctx) {
 			if (is_struct(_attachment) && variable_struct_exists(_attachment, "alt_anchor")) {
 				_anchor = _attachment[$ "alt_anchor"];
 			}
-			if (is_string(_anchor) && string_lower(string(_anchor)) == TUNE_ANCHOR_TRAIL) {
-				_trail_count += 1;
-				show_debug_message("[EMB] ERROR trail anchor deferred pattern=" + _pattern
-					+ " voice=" + _voice + " host=" + string(_host_on[$ "event_uid"]));
-				continue;
-			}
+			var _is_trail = is_string(_anchor) && string_lower(string(_anchor)) == TUNE_ANCHOR_TRAIL;
+			if (_is_trail) _trail_count += 1;
 
 			var _host_start = real(_host_on[$ "time"]);
 			var _host_end = real(_host_off[$ "time"]);
@@ -819,18 +1125,31 @@ function run_build_stage_resolve_embellishments(_ctx) {
 			var _components = embellishment_to_notes(_definition, _host_duration, _previous_duration,
 				_resolved[$ "bpm"], _resolved[$ "gracenote_override_ms"]);
 
-			var _anchor_index = is_string(_anchor) ? array_length(_components) : clamp(floor(real(_anchor)) - 1, 0, max(0, array_length(_components) - 1));
+			var _anchor_index = _is_trail ? 0 : (is_string(_anchor) ? array_length(_components) : clamp(floor(real(_anchor)) - 1, 0, max(0, array_length(_components) - 1)));
 			var _before_ms = 0;
 			var _after_ms = 0;
 			for (var _c = 0; _c < array_length(_components); _c++) {
 				if (_c < _anchor_index) _before_ms += real(_components[_c][$ "duration_ms"]);
 				else _after_ms += real(_components[_c][$ "duration_ms"]);
 			}
-			var _component_time = _host_start - _before_ms;
+			var _component_time = _is_trail ? _host_end : _host_start - _before_ms;
 			if (_before_ms > 0 && is_struct(_previous_off)) {
-				_previous_off[$ "time"] = min(real(_previous_off[$ "time"]), _component_time);
+				// Symmetric guard to the host-side clamp below: don't let stealing from the
+				// preceding note invert ITS duration if it is itself short.
+				var _new_previous_off = min(real(_previous_off[$ "time"]), _component_time);
+				var _previous_on = variable_struct_exists(_previous_on_by_voice, _voice)
+					? variable_struct_get(_previous_on_by_voice, _voice) : undefined;
+				if (is_struct(_previous_on)) _new_previous_off = max(_new_previous_off, real(_previous_on[$ "time"]) + 1);
+				_previous_off[$ "time"] = _new_previous_off;
 			}
-			_host_on[$ "time"] = _host_start + _after_ms;
+			// Ornament components trailing the anchor steal from the host's own sounding time
+			// (contract §2.1.2). On a short host (e.g. a 0.5-unit broken-rhythm note) a heavy
+			// ornament can steal more than the host has, pushing note_on past its own note_off —
+			// an inverted duration that corrupts scheduling (note_off -> marker -> note_on
+			// ordering assumes non-negative durations). Clamp so the host always keeps at least
+			// 1ms of sounding time instead of inverting.
+			var _new_host_on = _is_trail ? _host_start : _host_start + _after_ms;
+			_host_on[$ "time"] = _is_trail ? _new_host_on : min(_new_host_on, _host_end - 1);
 
 			for (var _c = 0; _c < array_length(_components); _c++) {
 				var _component = _components[_c];
@@ -839,25 +1158,27 @@ function run_build_stage_resolve_embellishments(_ctx) {
 				var _component_id = _component_serial;
 				_component_serial += 1;
 				var _component_note = tune_note_letter_to_midi(_component[$ "note"], _resolved[$ "base_midi"]);
+				var _component_run_ref = tune_uid_run_ref(_resolved[$ "segment_index"], _resolved[$ "run_iteration"], _component_uid);
 				array_push(_extra, {
 					time: _component_time, type: "note_on", note: _component_note, velocity: 70,
 					channel: _host_on[$ "channel"], part: _host_on[$ "part"], measure: _host_on[$ "measure"],
 					beat: _host_on[$ "beat"], beat_fraction: _host_on[$ "beat_fraction"],
 					is_embellishment: true, event_id: _component_id, event_uid: _component_uid,
-					host_event_uid: _host_on[$ "event_uid"], voice: _voice
+					run_ref: _component_run_ref, host_event_uid: _host_on[$ "event_uid"], voice: _voice
 				});
 				array_push(_extra, {
 					time: _component_time + _duration, type: "note_off", note: _component_note, velocity: 0,
 					channel: _host_on[$ "channel"], part: _host_on[$ "part"], measure: _host_on[$ "measure"],
 					beat: _host_on[$ "beat"], beat_fraction: _host_on[$ "beat_fraction"],
 					is_embellishment: true, event_id: _component_id, event_uid: _component_uid,
-					host_event_uid: _host_on[$ "event_uid"], voice: _voice
+					run_ref: _component_run_ref, host_event_uid: _host_on[$ "event_uid"], voice: _voice
 				});
 				_component_time += _duration;
 			}
 			_expanded_count += 1;
 		}
 		variable_struct_set(_previous_off_by_voice, _voice, _host_off);
+		variable_struct_set(_previous_on_by_voice, _voice, _host_on);
 	}
 
 	if (_missing_count > 0 || _trail_count > 0) {
@@ -871,15 +1192,18 @@ function run_build_stage_resolve_embellishments(_ctx) {
 }
 
 /// @function run_build_stage_emit_run_events(_ctx)
-/// @description Stage 7: assign MIDI channels and emit the ordered run event list. Not yet implemented.
+/// @description Stage 7: emit the ordered run event list with note_off, marker, note_on precedence at equal times.
 /// @param {struct} _ctx  Run context
 /// @returns {undefined}
 function run_build_stage_emit_run_events(_ctx) {
 	array_sort(_ctx[$ "projected"], function(a, b) {
 		var _time_diff = real(a[$ "time"] ?? 0) - real(b[$ "time"] ?? 0);
 		if (_time_diff != 0) return _time_diff;
-		if (string(a[$ "type"] ?? "") == "note_off" && string(b[$ "type"] ?? "") != "note_off") return -1;
-		if (string(b[$ "type"] ?? "") == "note_off" && string(a[$ "type"] ?? "") != "note_off") return 1;
+		var _type_a = string(a[$ "type"] ?? "");
+		var _type_b = string(b[$ "type"] ?? "");
+		var _rank_a = (_type_a == "note_off") ? 0 : ((_type_a == "marker") ? 1 : 2);
+		var _rank_b = (_type_b == "note_off") ? 0 : ((_type_b == "marker") ? 1 : 2);
+		if (_rank_a != _rank_b) return _rank_a - _rank_b;
 		return real(a[$ "event_id"] ?? 0) - real(b[$ "event_id"] ?? 0);
 	});
 }
@@ -887,8 +1211,12 @@ function run_build_stage_emit_run_events(_ctx) {
 /// @function run_build(_compiled, _run_config)
 /// @description Build the first playable run projection from a compiled tune. Rhythm maps and
 ///              ornament expansion remain identity/deferred until their dedicated stages land.
+///              Every emitted event carries `run_ref` (contract §2.2): `<segment_index>#0#<uid>`.
+///              Iteration is always stamped 0 here since the scheduler doesn't know the loop pass
+///              yet; callers fold in the actual iteration via `tune_uid_run_ref_with_iteration()`.
 /// @param {struct} _compiled  Compiled tune envelope
-/// @param {struct} [_run_config]  Player/run overrides such as bpm and base_midi
+/// @param {struct} [_run_config]  Player/run overrides: bpm, base_midi, `segment_index`
+///                                (0 for single-tune playback; a set passes its segment index)
 /// @returns {array} Scheduler-compatible note events
 function run_build(_compiled, _run_config = {}) {
 	var _ctx = {
@@ -1060,6 +1388,27 @@ function tune_compiled_validate_events(_compiled, _d) {
 function tune_compiled_validate_annotations(_compiled, _d) {
 	var _annotations = _compiled[$ "annotations"];
 	if (!is_array(_annotations)) return;
+	var _measure_refs = {};
+	var _beat_refs = {};
+	var _event_refs = {};
+	var _measures = _compiled[$ "structure"][$ "measures"];
+	var _beats = _compiled[$ "beat_grid"][$ "beats"];
+	var _events = _compiled[$ "events"];
+	for (var _m = 0; _m < array_length(_measures); _m++) {
+		variable_struct_set(_measure_refs, string(_measures[_m][$ "measure_uid"]), true);
+	}
+	for (var _b = 0; _b < array_length(_beats); _b++) {
+		variable_struct_set(_beat_refs, string(_beats[_b][$ "beat_uid"]), true);
+	}
+	if (is_struct(_events)) {
+		var _voices = variable_struct_get_names(_events);
+		for (var _v = 0; _v < array_length(_voices); _v++) {
+			var _list = variable_struct_get(_events, _voices[_v]);
+			for (var _e = 0; _e < array_length(_list); _e++) {
+				variable_struct_set(_event_refs, string(_list[_e][$ "event_uid"]), true);
+			}
+		}
+	}
 
 	for (var _i = 0; _i < array_length(_annotations); _i++) {
 		var _a = _annotations[_i];
@@ -1070,12 +1419,28 @@ function tune_compiled_validate_annotations(_compiled, _d) {
 			continue;
 		}
 
-		var _has = variable_struct_exists(_t, "measure_uid")
-			|| variable_struct_exists(_t, "beat_uid")
-			|| variable_struct_exists(_t, "event_uid");
-		if (!_has) {
+		var _target_kind = "";
+		var _target_uid = "";
+		var _target_exists = false;
+		if (variable_struct_exists(_t, "measure_uid")) {
+			_target_kind = "measure";
+			_target_uid = string(_t[$ "measure_uid"]);
+			_target_exists = variable_struct_exists(_measure_refs, _target_uid);
+		} else if (variable_struct_exists(_t, "beat_uid")) {
+			_target_kind = "beat";
+			_target_uid = string(_t[$ "beat_uid"]);
+			_target_exists = variable_struct_exists(_beat_refs, _target_uid);
+		} else if (variable_struct_exists(_t, "event_uid")) {
+			_target_kind = "event";
+			_target_uid = string(_t[$ "event_uid"]);
+			_target_exists = variable_struct_exists(_event_refs, _target_uid);
+		}
+		if (_target_kind == "") {
 			tune_diagnostics_add(_d, TUNE_DIAG_WARNING, "annotation_target_empty",
 				"Annotation target names no measure, beat or event.");
+		} else if (!_target_exists) {
+			tune_diagnostics_add(_d, TUNE_DIAG_ERROR, "annotation_target_unresolved",
+				"Annotation " + _target_kind + " target no longer resolves: " + _target_uid + ".");
 		}
 	}
 }

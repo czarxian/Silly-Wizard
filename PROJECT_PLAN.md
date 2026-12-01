@@ -32,20 +32,112 @@ Tunes originate from ABC notation, are edited in Excel, and exported as JSON con
 • 	All parts (pipes, drums, metronome, transitions) merge into a unified event stream
 This ensures deterministic, real‑time playback with no per‑frame computation overhead.
 
-**Tune management UI — pending:** expose manifest-backed tune defaults and editable performance profiles. Users need to accept defaults, select existing pointing/pulse/grouping profiles, duplicate and modify a profile, and assign it while adding a tune or changing how a tune is played.
+**Tune management UI — active:** use [TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md](TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md) as the authoritative source for pipeline, window-system, asset, data-contract, and UI roadmap decisions. The milestone tracker below records execution status only; detailed architecture and acceptance criteria stay in the report.
+
+**Workbench candidate slice:** the owner validated normal-artifact candidate ingestion, the manual score batch, session-only replacement and Candidate Score review. A new selection abandons the previous candidate; cancellation leaves it unchanged, and restart does not restore it. Superseded folders remain inactive on disk; the accepted library is not overwritten. Candidate acceptance, in-app ABC editing, existing-tune refinement and bulk regeneration remain later work; the retained Sets pane is unchanged.
+
+**Workbench audio preview:** the owner validated Play/Stop for accepted tunes and the ingested candidate. Shared MIDI readiness without a settling delay passed fresh-launch Preview and Calibration, repeated use, output change/reopen, and normal-gameplay regression tests. Preview and Calibration play on the configured output; normal gameplay retains its own initialization and prime. Preview reuses `run_build`, shared single-tune configuration, timestamp grouping and MIDI note dispatch, with a picker-owned clock/cursor and note cleanup; it does not enter gameplay or create history/performance runs. Compact icon-style transport remains later UI work. Count-in, metronome, seek/loop/pause, Score synchronization, Accept and automatic rendering are excluded.
+
+- [x] **Shared Preview/Calibration MIDI initialization:** runtime-validated with the immediate device-0 prime and no settling delay.
+
+**MIDI initialization observation:** fresh-launch Preview failed without the shared prime, although the Giavapps documentation does not describe priming as required. The owner reports that the silent immediate constructed note-on `[144, 65, 110]` and note-off `[128, 65, 0]` sent to device 0 suffice even when it is not the configured open output. Device 0 is not opened separately; the code warns if it is closed. The mechanism and whether device 0 actually received the messages remain unverified; Giavapps documents that only open devices receive messages. The earlier audible configured-output prime showed no perceptible change when nominal duration and velocity were reduced, and its immediate constructed note-off did not release reliably.
+
+**Playback performance follow-up:** diagnostic file gating is implemented; manual verification is pending. Next, compare matched Score-visible and markers-only runs using the existing Perf report before considering Score rendering changes.
+
+**Score/Marker control repair:** prepared timelines no longer disable the score-visibility toggle; live playback remains locked and other control gates are unchanged. GameMaker validation is pending.
+
+**Renderer experiment paused:** the incomplete launcher and smoke-test resources were unregistered after the extension prevented the project from opening. The existing accepted-tune batch path remains unchanged. Do not resume renderer or packaging work until the project owner confirms it opens and approves the next step.
 
 ### Tune Pipeline Checkpoint (2026-08-19)
 
-**Current working state:** manifest-backed tunes compile ABC into L0 structure, L1 beat grid, and per-voice L2 written events; load through the compiled-tune path; and play through `run_build` with BPM projection, meter-safe pulse profiles, written/default pointing, and common numeric/lead ornament expansion. The **V** developer inspector dumps L0/L1/L2 for review. Tune import (**N**) validates dependencies before writing artifacts.
+**Current working state:** manifest-backed tunes compile ABC into L0 structure, L1 beat grid, per-voice L2 written events, and validated L4 annotations. Missing/stale compiled caches rebuild before playback. Single tunes and sets now load through the canonical manifest path and build tune music through `run_build`, including unit-space cuts, beat/bar markers, meter-safe pulse profiles, written/default pointing, and common numeric/lead ornament expansion. No active GML call site remains to legacy tune-event loading or preprocessing. The **V** developer inspector dumps L0/L1/L2; the **P** developer harness runs deterministic greenfield fixtures.
 
-**Paused future feature — embellishment library replacement/UI:** runtime continues to use the established `datafiles/embellishments.json` catalog plus the small, validated `datafiles/embellishment_additions.json` patch catalog. `datafiles/source/Embellishment Library.csv` and its backup are reference material only and are not loaded at runtime. The broader canonical catalog, preceding-note context, variants, trailing/piobaireachd anchors, drum definitions, and user-facing library editor are deferred.
+**Phase 5 embellishment library replacement:** runtime now loads and validates `datafiles/source/Embellishment Library.csv` directly. Records are normalized for the existing expansion API, and lookup includes pattern, target, preceding-note context, voice, and variant selection. Trail placement is implemented for compiled runs. Timing-mode refinements, coverage reporting, and the user-facing library editor remain deferred.
 
-**Next implementation steps:**
-1. Validate current compiled single-tune playback across melody and harmony voices, including count-in, pointing, pulse fallback, common ornaments, loops, and post-play review.
-2. Migrate set loading/preprocessing from legacy tune JSON assumptions to manifest-backed compiled tunes and `run_build`, preserving transition/cut behavior.
-3. Persist/rebuild the derived tune-library index from manifests and remove remaining legacy tune-loader fallbacks once set playback reaches parity.
-4. Add tune-management UI for authored `pointing_id`, `pulse_id`, `grouping_id`, and embellishment variant selection.
-5. Resume embellishment-library replacement only after its CSV schema is stable; validate pattern + target + preceding-note + voice + variant resolution and prove coverage parity before runtime cutover.
+**Phase 6 legacy removal:** staged on 2026-09-11. The canonical compiled path has no active
+legacy tune-loader/preprocessor callers. Legacy definitions and migration helpers are marked
+`PHASE 6 PENDING REMOVAL` and remain only until the manual runtime gate is completed.
+
+### Runtime Follow-up Plan (2026-09-24)
+
+1. **Loop score-image correctness — in progress, first fix implemented.** Trace canonical score-row
+  identity through loop selection, runtime cache construction, render-plan creation, and draw-time
+  projection. Keep `structure.bars[].seq` as image identity and loop timing as placement only.
+  The first pass anchors iteration-1 placement to the first selected canonical row rather than the
+  first tune row, and applies Phase-6 `playback_to_image` during loop draw so pickup image 0 does
+  not shift every playable row. Validate loops starting at measure 1 and later measures, jump on/off, spacer
+  on/off, pickup/internal-pickup tunes, and repeated passes. Acceptance: every visible loop row
+  keeps the same image as non-loop playback and no selected row disappears.
+2. **Preplay timeline movement — code done, unverified.** Trace room-entry reset, `gv_bind_from_loaded_tune`,
+  `timeline_state.active/playhead_ms`, scheduler start state, and cached overlay refresh. Separate
+  prepared/static timeline state from actively advancing playback state. Acceptance: entering the
+  play room renders a stationary timeline until `tune_start` succeeds; replay and room re-entry do
+  not inherit prior timestamps.
+3. **Optional tune history index creation — code done, unverified.** Locate the optional read path, define the
+  empty index schema at its owner, guard the read with `file_exists`, and atomically create the file
+  when absent. Acceptance: first run creates `tune_history_index.json` without an error log and
+  subsequent reads preserve existing history.
+4. **Loop-compare export gating — code done, unverified.** Trace every snapshot/export caller and the owner/default
+  of `LOOP_COMPARE_DUMP_ENABLED`. Require an explicit developer/debug opt-in and keep parity checks
+  independent from CSV emission. Acceptance: normal loop playback writes no compare files; enabling
+  the flag writes one base/active pair for the requested run.
+
+**Next implementation steps:** The complete backend sequence is defined in
+`TUNE_PIPELINE_NON_UI_COMPLETION_PLAN_2026-08-22.md`. It closes remaining compile/run contracts,
+validates compiled single-tune playback, completes set/transition validation, bootstraps a fresh tune corpus and derived
+index, replaces the embellishment library after its new definition is supplied, and removes legacy
+definitions without migrating or preserving old tune data. The current execution checkpoint and
+remaining pre-Phase-5 gates are recorded in section 14 of that plan. Per the TM0.2 owner decision,
+TM2/TM3 work may proceed while unrelated backend/runtime gates continue. Loop-mode and
+internal-pickup score-image imperfections are accepted for TM-0 and are explicitly revisited in
+TM4.4; remaining backend gates still apply to release and to any feature that depends on them.
+
+### Tune Management UI — Milestone Tracker
+
+**Authority:** [`TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md`](TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md). This tracker is intentionally a short execution index, not a duplicate of its architecture or detailed phase plan. The owner has accepted the documented residual runtime caveats for this narrow read-only workbench slice; this does not clear the gate for broad authoring or release.
+
+- [x] **TM0.1 — Capture baseline corpus signatures** (no dependency). Runtime audit: 56 manifests/index rows/compiled caches, 29 pickup tunes, zero missing required compile layers; repeated signature matched. Evidence and signature are recorded in the report.
+- [x] **TM0.2 — Runtime baseline accepted with caveat** (after TM0.1). Owner considers runtime stable enough to proceed; loop-mode and internal-pickup score-image imperfections are accepted for TM-0 and assigned for review after TM4.4. Not independently rerun agent-side under the repository runtime rule.
+- [x] **TM0.3 — Verify score-render job lifecycle** (after TM0.1). Dalnahasaig external batch succeeded: 16 score PNGs and 16 manifest entries; one tune path verified, full-corpus/failure-path coverage remains open.
+- [ ] **TM1.1 — Make raw ABC discovery deterministic** (after TM0.1). Selector and load-time writable-manifest repair implemented; runtime audit confirms all 56 current prepared-source manifests have `raw.abc`; run the P harness/load verification next.
+- [ ] **TM1.2 — Correct manifest index rhythm access** (independent). Canonical `rhythm_type` read with legacy fallback implemented; run the P harness next.
+- [ ] **TM1.3 — Add source/prepared/score mapping fixture** (after TM1.1).
+- [ ] **TM1.4 — Record provisional pickup/donor contract and fixtures** (after TM1.3; finalize internal-pickup semantics after TM4.4).
+- [ ] **TM2.1 — Define window descriptors and coordinator APIs** (after TM0.2). Registry, idempotent visibility, groups, room modes, modal stack/input gate, and calibration lifecycle implemented; GameMaker lifecycle/focus tests pending; workbench modal/focus-return wiring is still future shell work.
+- [ ] **TM2.2 — Route existing window lifecycle through coordinator** (after TM2.1). Main windows, room transitions, tune-load close, judge/loop popup paths, and custom picker/field input gates migrated; verify existing workflows and remaining legacy fallbacks in-engine.
+- [ ] **TM2.3 — Create workbench shell and navigation** (after TM2.1). The initial shell is code-complete as an extension of the existing tune-picker layer; manual lifecycle, focus, and resolution validation is pending. Do not infer that a dedicated new window or set-workbench migration was built.
+- [ ] **TM2.4 — Define visual tokens and semantic asset states** (can run alongside TM2.1).
+- [ ] **TM2.5 — Add reusable input/list/canvas controls** (after TM2.3).
+- [ ] **TM2.6 — Add UI lifecycle regression checklist** (after TM2.1–TM2.5).
+- [ ] **TM3.1 — Build browser view model** (after TM1.2 and TM2.5). Code-complete for title search, rhythm/category/meter filters, title A–Z/Z–A sort, and stable selected-tune identity; runtime validation pending. Additional sort keys and tag editing remain future work.
+- [ ] **TM3.2 — Build tune detail and settings summary** (after TM3.1). Code-complete for descriptive metadata, explicit part selection, and per-player BPM/swing/grace preferences keyed by UID with legacy-key migration; runtime validation pending. Broader profile/performance summaries remain future work.
+- [ ] **TM3.3 — Add independent score preview** (after TM2.5 and TM0.3). Selected-part per-bar score images retain Structure's written order and ABC line groups, with image-dimension sizing at a common scale and visible mismatch/missing/error states. Aros Park written-image mapping passed initial runtime testing; the Score sizing correction and broader validation remain pending. Full score engraving, page navigation, and zoom are not included.
+- [ ] **TM3.4 — Add independent audio preview transport** (after TM2.3). All-voices Play/Stop and shared MIDI readiness passed owner testing. Broader transport controls remain deferred.
+- [ ] **TM3.5 — Add Play handoff regression** (after TM3.1–TM3.3). Runtime validation remains pending; audio preview is not a prerequisite.
+- [ ] **TM4.1 — Implement import staging and review** (after TM1.1 and TM2.5). Normal-artifact import, manual score rendering, session-only replacement and Diagnostics/Structure/Score/ABC review passed owner runtime validation. Candidate Play/Stop and shared MIDI readiness passed owner testing. Acceptance remains future work.
+- [ ] **TM4.2 — Implement transactional ingest/re-ingest** (after TM4.1). Deferred with import staging; no tune-source writes or re-ingestion were added in this pass.
+- [ ] **TM4.3 — Add raw/prepared ABC views** (after TM4.1). Read-only Raw/Prepared ABC inspection is code-complete in the initial workbench; runtime validation pending. Import, editing, and transactional regeneration remain deferred.
+- [ ] **TM4.4 — Build structure/source mapping view and review internal pickups** (after TM1.3 and TM3.3; owner design input required before final mapping). A basic read-only compiled-bar/role view is code-complete; complete written-bar/playback/image mapping and internal-pickup semantics remain deferred and runtime-unverified.
+- [ ] **TM4.5 — Build beat and pulse inspector** (after provisional TM1.4 and TM2.5). A read-only Rhythm view now displays runtime-resolved profiles, pulse weights, grouping, and player preferences; runtime validation pending. Beat visualization and metronome audition remain future work.
+- [ ] **TM4.6 — Add rhythm profile assignment** (after TM4.5 and settings-inheritance decision).
+- [ ] **TM4.7 — Add tune embellishment variant selection** (after TM4.1/TM4.6 and TM7 schema decision).
+- The existing Sets pane remains available in the Tune Workbench. Migration to a dedicated set-workbench is deferred and is not part of the initial browser/inspection release.
+- [ ] **TM5.1 — Version set model and UID references** (after TM1.1/TM3.1 and settings-inheritance decision).
+- [ ] **TM5.2 — Implement set CRUD and ordering** (after TM5.1 and TM2.5).
+- [ ] **TM5.3 — Add transition and per-entry settings** (after TM5.1/TM3.2 and settings-inheritance decision).
+- [ ] **TM5.4 — Add set validation and preview** (after TM5.2/TM5.3).
+- [ ] **TM6.1 — Specify versioned performance schema** (after TM1.1 and performance semantics decision).
+- [ ] **TM6.2 — Add performance browser/default selection** (after TM6.1 and TM2.5).
+- [ ] **TM6.3 — Add read-only performance preview** (after TM6.2/TM3.3/TM3.4).
+- [ ] **TM6.4 — Add reversible event editing** (after TM6.3).
+- [ ] **TM7.1 — Specify embellishment taxonomy and precedence** (after TM4.6 and owner decision).
+- [ ] **TM7.2 — Add catalog browser and contextual preview** (after TM2.5/TM7.1).
+- [ ] **TM7.3 — Add validated edit/duplicate/default operations** (after TM7.2).
+- [ ] **TM8.1 — Run corpus-level browser/import/preview matrix** (after TM3/TM4).
+- [ ] **TM8.2 — Run set/performance/embellishment matrix** (after TM5–TM7).
+- [ ] **TM8.3 — Run UI lifecycle and playback regression matrix** (after TM2–TM7).
+
+**Status rule:** detailed task scope and acceptance live under “Actionable Work Breakdown” and “Starter Implementation Plans” in the report. Check a task only when its report-defined completion check passes; code-complete work awaiting GameMaker validation remains unchecked and marked runtime-unverified. Task dependencies may be parallelized only where the report explicitly allows it.
 
 ## Post-Play Runtime Reporting Implementation
 
@@ -3146,4 +3238,3 @@ Set-zoom motion stabilization checkpoint (2026-06-06):
   - if source zoom inputs (`measures_ahead/measures_behind`) change, refresh the lock;
   - outside set mode (or when disabled), preserve existing measure-based behavior as fallback.
 - Added cfg default `timeline_cfg.notebeam_set_stable_ms_window = true` and reset lock fields on new timeline bind (`gv_bind_timeline_on_tune_start`) to avoid stale carry-over between runs.
-

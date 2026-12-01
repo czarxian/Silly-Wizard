@@ -1,5 +1,7 @@
 image_index = 1; // Return to hover after click
 
+if (!ui_window_input_allowed(id)) exit;
+
 // Coordinate-space contract:
 // - gameviz/notebeam click handlers consume GUI-space positions.
 // - tune-structure click handler consumes room/screen-space positions.

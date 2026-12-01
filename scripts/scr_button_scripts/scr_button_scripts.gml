@@ -16,6 +16,7 @@
 		if (is_real(button_ID) && button_ID < 0) return;
 
 		var ctx = scr_button_get_ctx(_ctx);
+		if (ctx != noone && !ui_window_input_allowed(ctx)) return;
 
 		switch (button_ID) {
 			case 0: scr_script_not_set(ctx); break;						//"button"
@@ -56,8 +57,6 @@
 			case 35: scr_calibration_save_profile(ctx); break;
 			case 36: scr_calibration_toggle_advanced(ctx); break;
 			case 37: scr_calibration_apply_profile(ctx); break;
-			case 38: scr_settings_data_root_set(ctx); break;
-			case 39: scr_settings_data_root_reset_auto(ctx); break;
 			case 40: scr_viewport_ahead_change(ctx); break;
 			// Compatibility aliases for calibration controls if RoomUI script indices drift.
 			case 78: scr_calibration_test_preview(ctx); break;
@@ -631,11 +630,11 @@
 	/// @objects none
 	/// @callers scr_button_export_planned_events_snapshot
 	function scr_button_debug_get_root_dir() {
-		var root = "datafiles/debug/";
+		var root = scr_path("debug");
 		if (is_undefined(diag_log_get_debug_root) == false) {
 			root = string(diag_log_get_debug_root());
 		}
-		if (string_length(root) <= 0) root = "datafiles/debug/";
+		if (string_length(root) <= 0) root = scr_path("debug");
 		var last_ch = string_copy(root, string_length(root), 1);
 		if (last_ch != "/" && last_ch != "\\") root += "/";
 		if (!directory_exists(root)) directory_create(root);
@@ -797,6 +796,20 @@
 	function scr_button_build_measure_nav_map_for_ownership(_events) {
 		var out = { entries: [] };
 		if (!is_array(_events) || array_length(_events) <= 0) return out;
+
+		// Structural identity comes from the cached canonical nav projection. Runtime event
+		// timestamps remain only as the ownership window coordinate system.
+		var _canonical_nav = gv_build_measure_nav_map(_events);
+		if (is_struct(_canonical_nav)
+			&& is_array(_canonical_nav[$ "entries"] ?? [])
+			&& array_length(_canonical_nav[$ "entries"]) > 0) {
+			return _canonical_nav;
+		}
+		if (is_undefined(gv_structural_diagnostics_fallback_enabled)
+			|| !gv_structural_diagnostics_fallback_enabled()) {
+			show_debug_message("[STRUCTURE] Canonical ownership table unavailable; legacy ownership reconstruction disabled.");
+			return out;
+		}
 
 		var measure_start_marker = {};
 		var measure_start_any = {};
@@ -1001,7 +1014,8 @@
 				}
 			}
 
-			if (owner_nav_idx < 0 && ev_measure >= 1) {
+			if (owner_nav_idx < 0 && ev_measure >= 1
+				&& gv_structural_diagnostics_fallback_enabled()) {
 				var pmk = string(ev_part) + ":" + string(ev_measure);
 				var pmki = pmk + ":" + string(ev_iter);
 				if (variable_struct_exists(nav_index_by_part_measure_iter, pmki)) {
@@ -1191,6 +1205,37 @@
 
 		global.playback_events = [];
 		global.playback_events_active = [];
+		global.score_structure_bars = [];
+		global.score_units_per_measure = 0;
+		global.score_lane_meta = [];
+		global.score_playback_map = [];
+		global.score_measure_map = [];
+		global.score_snippet_durations = [];
+		global.score_has_pickup = false;
+		global.score_transition_images = {};
+		if (is_undefined(scr_score_override_groups_clear) == false) scr_score_override_groups_clear();
+		global.score_override_groups = {};
+		global.playback_set_measure_nav_all = [];
+		if (is_undefined(scr_playback_context_init) == false) scr_playback_context_init();
+		if (variable_global_exists("selected_player_tune_channel")) global.selected_player_tune_channel = 2;
+		if (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg)) global.timeline_cfg.tune_channel = 2;
+		if (variable_global_exists("score_lane_sprites") && is_array(global.score_lane_sprites)) {
+			for (var _reset_sprite_i = 0; _reset_sprite_i < array_length(global.score_lane_sprites); _reset_sprite_i++) {
+				if (sprite_exists(global.score_lane_sprites[_reset_sprite_i])) sprite_delete(global.score_lane_sprites[_reset_sprite_i]);
+			}
+		}
+		global.score_lane_sprites = [];
+		if (variable_global_exists("score_segments_sprites") && is_array(global.score_segments_sprites)) {
+			for (var _reset_segment_i = 0; _reset_segment_i < array_length(global.score_segments_sprites); _reset_segment_i++) {
+				var _reset_segment = global.score_segments_sprites[_reset_segment_i];
+				if (!is_struct(_reset_segment) || !is_array(_reset_segment[$ "sprites"] ?? [])) continue;
+				var _reset_segment_sprites = _reset_segment[$ "sprites"];
+				for (var _reset_segment_sprite_i = 0; _reset_segment_sprite_i < array_length(_reset_segment_sprites); _reset_segment_sprite_i++) {
+					if (sprite_exists(_reset_segment_sprites[_reset_segment_sprite_i])) sprite_delete(_reset_segment_sprites[_reset_segment_sprite_i]);
+				}
+			}
+		}
+		global.score_segments_sprites = [];
 
 		// Reset single-tune + set state so a new play flow always starts clean.
 		if (script_exists(asset_get_index("scr_set_init_global"))) {
@@ -1199,6 +1244,7 @@
 		global.current_set = [];
 		global.current_set_item_index = -1;
 		global.current_tune_filename = "";
+		global.current_tune_uid = "";
 		global.tune_selection = -1;
 		global.selected_tune_time_sig = "";
 
@@ -1211,6 +1257,9 @@
 				_tune_data_reset.performance = {};
 				_tune_data_reset.metronome = {};
 				_tune_data_reset.events = [];
+				_tune_data_reset.compiled = undefined;
+				_tune_data_reset.authored = {};
+				_tune_data_reset.score_manifest = {};
 				_tune_data_reset.event_count = 0;
 				_tune_data_reset.is_loaded = false;
 				_tune_data_reset.filename = "";
@@ -1246,6 +1295,32 @@
 			global.timeline_state.score_popup_nav_idx = -1;
 			global.timeline_state.score_detail_popup = false;
 			global.timeline_state.loop_iteration_scores = [];
+			global.timeline_state.structural_measure_starts = [];
+			global.timeline_state.measure_nav_entries = [];
+			global.timeline_state.measure_nav_parts = [1];
+			global.timeline_state.measure_nav_pickup_by_part = {};
+			global.timeline_state.measure_nav_scroll_row = 0;
+			global.timeline_state.measure_nav_total_rows = 0;
+			global.timeline_state.measure_nav_view_rows = 0;
+			global.timeline_state.measure_nav_tile_hitboxes = [];
+			global.timeline_state.measure_nav_controls = {};
+			global.timeline_state.tune_structure_model = { segments: [] };
+			global.timeline_state.tune_structure_model_parity = {};
+			global.timeline_state.tune_structure_model_reason = "session_reset";
+			global.timeline_state.loop_session = {};
+			global.timeline_state.loop_runtime_cache = {};
+			global.timeline_state.score_render_plan = {};
+			global.timeline_state.score_render_plan_needs_rebuild = true;
+			global.timeline_state.score_render_plan_pending_reason = "session_reset";
+			global.timeline_state.score_lane_layout_cache_single = {};
+			global.timeline_state.score_render_plan_stats = {
+				hits: 0,
+				misses: 0,
+				builds: 0,
+				invalidations: 0,
+				last_log_ms: 0,
+				last_reason: "session_reset"
+			};
 		}
 
 		scr_button_reset_loop_state();
@@ -1253,10 +1328,12 @@
 		// Force close floating gameplay windows.
 		var _layers = ["judge_settings_layer", "player_window_layer", "loop_score_overview_layer"];
 		for (var _li = 0; _li < array_length(_layers); _li++) {
-			var _lid = layer_get_id(_layers[_li]);
-			if (_lid != -1) {
-				layer_set_visible(_lid, false);
-				instance_deactivate_layer(_lid);
+			if (!ui_window_set_layer_open(_layers[_li], false)) {
+				var _lid = layer_get_id(_layers[_li]);
+				if (_lid != -1) {
+					layer_set_visible(_lid, false);
+					instance_deactivate_layer(_lid);
+				}
 			}
 		}
 
@@ -1394,6 +1471,15 @@
 			&& variable_struct_exists(global.timeline_state, "measure_ms"))
 			? max(1, real(global.timeline_state.measure_ms))
 			: 2000;
+		// Prefer the first selected measure's own span over the meter-derived estimate.
+		var _first_ref = selected_refs[0];
+		if (is_struct(_first_ref)) {
+			var _first_ref_start = real(scr_button_struct_get(_first_ref, "timeline_start_ms", -1));
+			var _first_ref_end = real(scr_button_struct_get(_first_ref, "timeline_end_ms", -1));
+			if (_first_ref_start >= 0 && _first_ref_end > _first_ref_start + 1) {
+				measure_duration_ms = _first_ref_end - _first_ref_start;
+			}
+		}
 		var boundary_times = [];
 		for (var mti = 0; mti < array_length(_base_events); mti++) {
 			var mev = _base_events[mti];
@@ -1505,7 +1591,8 @@
 		var cursor_time = 0;
 		if (jump_to_selection) {
 			if (array_length(prefix_events) > 0) {
-				cursor_time = max(0, prefix_max_t - prefix_min_t + 1);
+				// The count-in ends where measure 1 begins, not at its last click.
+				cursor_time = max(0, max(prefix_max_t, tune_start_ms) - prefix_min_t);
 			}
 		} else {
 			cursor_time = max(0, loop_start - prefix_min_t);
@@ -1806,7 +1893,8 @@
 	//CASE 1 	
 	//Main Menu - Play button
 	/// @function scr_goto_playroom()
-	/// @description Preprocess tune/set, merge metronome events, build global.playback_events, then go to Room_play.
+	/// @description Preprocess tune/set, then go to Room_play.
+	/// @returns {undefined}
 	/// @reads global.tune, global.current_set, global.current_set_item_index, global.count_in_measures, global.pending_auto_start_play
 	/// @writes global.playback_events, global.score_segments_sprites, global.SET_PREP_LAST_TOTAL_MS, global.SET_PREP_LAST_SCORE_MS, global.SET_PREP_LAST_NAV_MS, global.enable_current_note_layer, global.pending_layer_mode, global.pending_layer_room, global.pending_auto_start_play
 	/// @objects obj_tune (loaded tune instance)
@@ -1840,18 +1928,20 @@
 					if (_pc_fn_i != "") {
 						// Clear without deleting sprites so each segment load is independent.
 						global.score_lane_sprites = [];
-						global.score_playback_map = [];
+						global.score_structure_bars = is_struct(_pc_seg_i)
+							? (_pc_seg_i[$ "score_bars"] ?? []) : [];
+						global.score_units_per_measure = is_struct(_pc_seg_i)
+							? real(_pc_seg_i[$ "score_units_per_measure"] ?? 0) : 0;
 						if (variable_global_exists("score_lane_meta")) global.score_lane_meta = [];
 						global.score_override_groups = {};
 						global.playback_context[$ "active_segment"] = _si;
 						scr_score_sprites_load(_pc_fn_i, undefined);
 						global.score_segments_sprites[_si] = {
 							sprites: global.score_lane_sprites,
-							pbmap:   global.score_playback_map,
+							bars: variable_global_exists("score_structure_bars") ? global.score_structure_bars : [],
+							units_per_measure: variable_global_exists("score_units_per_measure") ? global.score_units_per_measure : 0,
 							meta:    variable_global_exists("score_lane_meta") ? global.score_lane_meta : [],
-							durations: variable_global_exists("score_snippet_durations") ? global.score_snippet_durations : [],
 							units_per_measure: variable_global_exists("score_units_per_measure") ? real(global.score_units_per_measure) : 0,
-							has_pickup: variable_global_exists("score_has_pickup") ? global.score_has_pickup : false,
 							override_groups: variable_global_exists("score_override_groups") ? global.score_override_groups : {}
 						};
 					}
@@ -1861,11 +1951,10 @@
 				if (_pc_seg_n > 0 && is_struct(global.score_segments_sprites[0])) {
 					var _s0 = global.score_segments_sprites[0];
 					global.score_lane_sprites = _s0.sprites;
-					global.score_playback_map = _s0.pbmap;
+					global.score_structure_bars = _s0[$ "bars"] ?? [];
+					global.score_units_per_measure = real(_s0[$ "units_per_measure"] ?? 0);
 					if (variable_global_exists("score_lane_meta")) global.score_lane_meta = _s0.meta;
-					if (variable_global_exists("score_snippet_durations")) global.score_snippet_durations = _s0.durations;
 					if (variable_global_exists("score_units_per_measure")) global.score_units_per_measure = real(_s0.units_per_measure ?? 0);
-					if (variable_global_exists("score_has_pickup")) global.score_has_pickup = bool(_s0[$ "has_pickup"] ?? false);
 					global.score_override_groups = _s0[$ "override_groups"] ?? {};
 				}
 				// Build the flat prebuilt measure-nav table now that all segment caches are populated.
@@ -1876,6 +1965,9 @@
 				global.SET_PREP_LAST_NAV_MS = (get_timer() - _set_nav_prepare_start_us) * 0.001;
 				global.SET_PREP_LAST_TOTAL_MS = (get_timer() - _set_prepare_start_us) * 0.001;
 				global.SET_PREP_LAST_SCORE_MS = max(0, global.SET_PREP_LAST_TOTAL_MS - global.SET_PREP_LAST_NAV_MS);
+				if (_pc_seg_n > 0) {
+					gv_apply_cached_segment_runtime(0);
+				}
 			}
 		} else {
 		// ── SINGLE TUNE PATH ────────────────────────────────────────────────
@@ -1895,6 +1987,9 @@
 				if (is_struct(_active_after_ctx)) {
 					scr_button_sync_single_tune_settings_segment(_active_after_ctx);
 				}
+			}
+			if (is_undefined(gv_bind_from_loaded_tune) == false) {
+				gv_bind_from_loaded_tune();
 			}
 		} else {
 			show_debug_message("WARNING: No tune loaded, proceeding without events");
@@ -2028,9 +2123,9 @@
     //CASE 3 Open Window
 	//Open Settings and Tune window from main menu, close them from windows close button
 	/// @function scr_open_window(layer_num, vis)
-	/// @description Show or hide a UI layer; populates metadata fields (MIDI device names, metronome pattern) when opening.
+	/// @description Set layer visibility; omitted vis toggles, explicit vis shows/hides. Refresh tune/settings data on open.
 	/// @param layer_num Integer layer index to show/hide
-	/// @param vis true = make visible; false/undefined = toggle (hide all then show target)
+	/// @param vis Optional bool desired visibility; omitted means toggle.
 	/// @reads global.ui_assets, global.tune, global.metronome_pattern_options, global.metronome_pattern_selection, global.midi_input_device, global.midi_output_device, global.midi_input_device_name, global.midi_output_device_name
 	/// @writes global.midi_input_device, global.midi_output_device, global.midi_input_device_name, global.midi_output_device_name (resets stale refs)
 	/// @objects obj_tune (reads tune_data), obj_field_base (updates field contents)
@@ -2038,29 +2133,19 @@
 	function scr_open_window(layer_num, vis = undefined) {
 		var layer_name = GetLayerNameFromIndex(layer_num);
 		var layer_id = layer_get_id(layer_name);
-		var current_visibility = layer_get_visible(layer_id); // Get the current visibility
-		if (is_undefined(vis)) vis = false;		
-		
-		if (vis == false) {
-			for (var i = 1; i < array_length(global.ui_assets); i++) {
-					var cur_layer_name = GetLayerNameFromIndex(i);
-					var cur_layer_id = layer_get_id(cur_layer_name);
-					if (cur_layer_id != -1) {
-						layer_set_visible(cur_layer_id, false);
-						instance_deactivate_layer(cur_layer_id);
-					}
-			}
+		if (layer_name == "unknown layer" || layer_id == -1) return false;
+		var current_visibility = layer_get_visible(layer_id);
+		var requested_visibility = is_undefined(vis) ? !current_visibility : bool(vis);
+		if (requested_visibility) ui_window_hide_all_except(layer_name, true);
+		if (!ui_window_set_layer_open(layer_name, requested_visibility)) {
+			layer_set_visible(layer_id, requested_visibility);
+			if (requested_visibility) instance_activate_layer(layer_id);
+			else instance_deactivate_layer(layer_id);
 		}
-		layer_set_visible(layer_id, !current_visibility); // Toggle visibility
-
 		var new_visibility = layer_get_visible(layer_id);
-		if (new_visibility) {
-			instance_activate_layer(layer_id);
-		} else {
-			instance_deactivate_layer(layer_id);
-		}
+		var visibility_changed = (new_visibility != current_visibility);
 		// If we just opened the tune window, populate the picker
-		if (new_visibility && layer_name == "tune_window_layer") {
+		if (visibility_changed && new_visibility && layer_name == "tune_window_layer") {
 			scr_tune_picker_populate();
 			
 			// Refresh metronome pattern list for current tune/mode
@@ -2080,7 +2165,7 @@
 		}
 		
 		// If we opened settings window, update metronome pattern list based on current tune
-		if (new_visibility && layer_name == "settings_window_layer") {
+		if (visibility_changed && new_visibility && layer_name == "settings_window_layer") {
 			// Refresh MIDI device lists each time settings opens (handles runtime port changes)
 			MIDI_scan_input_devices();
 			MIDI_scan_output_devices();
@@ -2192,7 +2277,7 @@
 			
 			metronome_update_pattern_list(time_sig);
 			scr_button_calibration_refresh_ui();
-			scr_settings_refresh_data_root_field();
+			scr_settings_refresh_tune_workspace_field();
 
 			// Refresh View ahead / behind fields. Behind stays locked at half of ahead.
 			var _vcfg = gv_ensure_timeline_cfg_defaults();
@@ -2206,21 +2291,11 @@
 			}
 		}
 
-		if (layer_name == "calibration_window_layer") {
-			if (new_visibility) {
-				if (script_exists(asset_get_index("timing_calibration_apply_profile_for_current_device"))) {
-					timing_calibration_apply_profile_for_current_device();
-				}
-				timing_calibration_begin_session();
-			} else {
-				timing_calibration_close_session(timing_calibration_get_session_commit_on_close());
-			}
-			scr_button_calibration_refresh_ui();
+		if (new_visibility) {
+			scr_ui_refresh(layer_num);
+			scr_update_fields(layer_num);
 		}
-
-    // Refresh and update fields for the target window
-		scr_ui_refresh(layer_num);
-		scr_update_fields(layer_num);
+		return true;
 	}
 	
 	//CASE 4 
@@ -2333,8 +2408,12 @@
 	
 	//CASE 8 - change settings specific for MIDI out
 	/// @function scr_settings_MIDI_Out_change(_ctx)
-	/// @description Cycle to the next/previous MIDI output device and update the UI field.
-	/// @writes global.midi_output_device, global.midi_output_device_name
+	/// @description Cycle the MIDI output selection and update its configured identity and UI field.
+	/// @param {instance} [_ctx] Button context.
+	/// @returns {undefined}
+	/// @reads MIDI output devices, button and field state
+	/// @writes global.midi_output_device, global.midi_output_device_name, global.midi_output_readiness, UI field
+	/// @objects button context and field
 	/// @callers scr_handle_button_click (button 8)
 	function scr_settings_MIDI_Out_change(_ctx = noone)	{
 		var ctx = scr_button_get_ctx(_ctx);
@@ -2373,6 +2452,7 @@
 		scr_button_field_set(field, "field_contents", field_contents);
 		global.midi_output_device = field_value;
 		global.midi_output_device_name = field_contents;
+		global.midi_output_readiness.configured_name = string(field_contents);
 		show_debug_message(string(field_contents) + " " + string(field_value));
 	}
 
@@ -2422,143 +2502,19 @@
 		show_debug_message("[SETTINGS] Logs " + (logs_enabled ? "ON" : "OFF"));
 	}
 
-	/// @function scr_settings_refresh_data_root_field()
-	/// @description Refresh the settings field text for tune content root mode (AUTO/CUSTOM) and current resolved tune root.
-	/// @reads global.primary_data_root_override
+	/// @function scr_settings_refresh_tune_workspace_field()
+	/// @description Display the fixed writable Tune Workspace path in Settings.
 	/// @writes obj_field_base.field_value/field_contents for setting_field_tune_root
 	/// @objects obj_field_base
-	/// @callers scr_open_window, scr_settings_data_root_set, scr_settings_data_root_reset_auto
-	function scr_settings_refresh_data_root_field() {
+	/// @callers scr_open_window
+	function scr_settings_refresh_tune_workspace_field() {
 		var field = scr_button_find_field_by_ui_name("setting_field_tune_root");
 		if (!instance_exists(field)) return;
-
-		var override_root = "";
-		if (variable_global_exists("primary_data_root_override")) {
-			override_root = scr_tune_library_normalize_root(global.primary_data_root_override);
-		}
-
-		var resolved_root = script_exists(asset_get_index("scr_data_paths_get_content_root"))
-			? scr_data_paths_get_content_root()
-			: "datafiles/";
-
-		var contents = (override_root != "")
-			? ("CUSTOM: " + override_root)
-			: ("AUTO: " + resolved_root);
 
 		scr_button_field_set(field, "field_min_value", 0);
 		scr_button_field_set(field, "field_max_value", 0);
 		scr_button_field_set(field, "field_value", 0);
-		scr_button_field_set(field, "field_contents", contents);
-	}
-
-	/// @function scr_settings_data_root_set(_ctx)
-	/// @description Set a custom tune content root (folder path prompt with optional file-picker assist), persist to runtime paths config, and regenerate the tune library.
-	/// @param _ctx Button context
-	/// @reads global.primary_data_root_override
-	/// @writes global.primary_data_root_override, runtime paths config, global.tune_library
-	/// @objects obj_field_base
-	/// @callers scr_handle_button_click (button 38)
-	function scr_settings_data_root_set(_ctx = noone) {
-		var seed = "";
-		if (variable_global_exists("primary_data_root_override")) {
-			seed = scr_tune_library_normalize_root(global.primary_data_root_override);
-		}
-		if (seed == "" && script_exists(asset_get_index("scr_data_paths_get_content_root"))) {
-			seed = scr_data_paths_get_content_root();
-		}
-
-		var picked = "";
-		var picker_filter = "All files (*.*)|*.*";
-
-		// Select any file under the desired root; the containing folder is used as root.
-		var raw = "";
-		if (seed != "" && directory_exists(seed)) {
-			picked = get_open_filename(picker_filter, seed + "pick_any_file.tmp");
-		}
-		if (string_trim(string(picked)) == "") {
-			picked = get_open_filename(picker_filter, "");
-		}
-		raw = string(picked);
-		raw = string(raw);
-		if (string_trim(raw) == "") return;
-
-		var root = scr_tune_library_normalize_root(raw);
-		if (root != "" && !directory_exists(root) && file_exists(root)) {
-			root = scr_tune_library_normalize_root(scr_tune_library_get_parent_dir(root));
-		}
-
-		// Accept either direct data root (.../datafiles/) or project root (.../) containing datafiles/tunes.
-		if (root != "" && !directory_exists(root + "tunes/") && directory_exists(root + "datafiles/tunes/")) {
-			root = scr_tune_library_normalize_root(root + "datafiles/");
-		}
-
-		if (root == "") return;
-		if (!directory_exists(root)) {
-			show_message("Could not access selected folder:\n" + root);
-			return;
-		}
-
-		var tunes_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-			? scr_tune_library_normalize_root(root + "tunes/")
-			: (root + "tunes/");
-
-		if (!directory_exists(tunes_root)) {
-			show_debug_message("[SETTINGS] Data root rejected (missing /tunes folder): " + root);
-			show_message("Could not find a tunes folder under:\n" + root + "\n\nPick your tune content root (the folder that contains /tunes).\nIf you selected the project root, pick the datafiles folder instead.");
-			return;
-		}
-		if (!scr_tune_library_root_has_json_content(tunes_root)) {
-			show_debug_message("[SETTINGS] Data root accepted but /tunes has no tune JSON yet: " + root);
-		}
-
-		global.primary_data_root_override = root;
-		global.tune_library_root_override = root + "tunes/";
-		if (script_exists(asset_get_index("scr_data_paths_save_primary_root_to_config"))) {
-			scr_data_paths_save_primary_root_to_config(root);
-		} else if (script_exists(asset_get_index("scr_tune_library_save_root_override_to_config"))) {
-			scr_tune_library_save_root_override_to_config(root + "tunes/");
-		}
-
-		scr_regenerate_tune_library();
-		scr_settings_refresh_data_root_field();
-		show_debug_message("[SETTINGS] Tune content root set: " + root);
-	}
-
-	/// @function scr_settings_data_root_reset_auto(_ctx)
-	/// @description Clear custom tune content root override, persist AUTO mode to runtime paths config, and regenerate the tune library.
-	/// @param _ctx Button context
-	/// @writes global.primary_data_root_override, runtime paths config, global.tune_library
-	/// @callers scr_handle_button_click (button 39)
-	function scr_settings_data_root_reset_auto(_ctx = noone) {
-		global.primary_data_root_override = "";
-		global.tune_library_root_override = "";
-		if (script_exists(asset_get_index("scr_data_paths_save_primary_root_to_config"))) {
-			scr_data_paths_save_primary_root_to_config("");
-		} else if (script_exists(asset_get_index("scr_tune_library_save_root_override_to_config"))) {
-			scr_tune_library_save_root_override_to_config("");
-		}
-
-		scr_regenerate_tune_library();
-		scr_settings_refresh_data_root_field();
-		show_debug_message("[SETTINGS] Tune content root reset to AUTO");
-	}
-
-	/// @function scr_settings_refresh_tune_root_field()
-	/// @description Backward-compatible alias.
-	function scr_settings_refresh_tune_root_field() {
-		scr_settings_refresh_data_root_field();
-	}
-
-	/// @function scr_settings_tune_root_set(_ctx)
-	/// @description Backward-compatible alias.
-	function scr_settings_tune_root_set(_ctx = noone) {
-		scr_settings_data_root_set(_ctx);
-	}
-
-	/// @function scr_settings_tune_root_reset_auto(_ctx)
-	/// @description Backward-compatible alias.
-	function scr_settings_tune_root_reset_auto(_ctx = noone) {
-		scr_settings_data_root_reset_auto(_ctx);
+		scr_button_field_set(field, "field_contents", scr_path("tunes"));
 	}
 
 	//CASE 32 - Manual calibration offset nudge (+/- 1ms) for audio/visual fields
@@ -2594,7 +2550,12 @@
 
 	//CASE 33 - Start/stop continuous calibration test loop
 	/// @function scr_calibration_test_preview(_ctx)
-	/// @description Toggle the continuous preview loop for the current calibration mode.
+	/// @description Toggle the calibration loop and preserve its stopped or unavailable status.
+	/// @param {instance} [_ctx] Button context.
+	/// @returns {undefined}
+	/// @reads calibration mode and offsets
+	/// @writes global.timing_calibration.last_message, calibration UI, MIDI output
+	/// @objects calibration UI
 	/// @callers scr_handle_button_click (button 33)
 	function scr_calibration_test_preview(_ctx = noone) {
 		var state = timing_calibration_ensure_state();
@@ -2619,8 +2580,6 @@
 				+ " (audio " + string_format(audio_ms, 0, 1)
 				+ " ms, visual " + string_format(visual_ms, 0, 1)
 				+ " ms, MIDI In " + string_format(input_ms, 0, 1) + " ms).";
-		} else {
-			state.last_message = "Calibration test stopped.";
 		}
 		scr_button_calibration_refresh_ui();
 	}
@@ -2825,7 +2784,7 @@
 		var save_override_script = asset_get_index("scoring_tune_override_save_current");
 		if (script_exists(save_override_script)) {
 			var override_filename = scr_button_get_single_tune_override_target_filename();
-			script_execute(save_override_script, override_filename);
+			script_execute(save_override_script, override_filename, scr_button_get_selected_tune_uid());
 		}
 		var _bpm_is_set_mode = scr_button_is_set_mode();
 		if (!_bpm_is_set_mode) {
@@ -2897,7 +2856,7 @@
 		var save_override_script = asset_get_index("scoring_tune_override_save_current");
 		if (script_exists(save_override_script)) {
 			var override_filename = scr_button_get_single_tune_override_target_filename();
-			script_execute(save_override_script, override_filename);
+			script_execute(save_override_script, override_filename, scr_button_get_selected_tune_uid());
 		}
 		if (!scr_button_is_set_mode()) {
 			scr_button_prepare_single_tune_playback_events();
@@ -2936,7 +2895,7 @@
 		var save_override_script = asset_get_index("scoring_tune_override_save_current");
 		if (script_exists(save_override_script)) {
 			var override_filename = scr_button_get_single_tune_override_target_filename();
-			script_execute(save_override_script, override_filename);
+			script_execute(save_override_script, override_filename, scr_button_get_selected_tune_uid());
 		}
 		if (!scr_button_is_set_mode()) {
 			scr_button_prepare_single_tune_playback_events();
@@ -2987,7 +2946,7 @@
 				var save_override_script = asset_get_index("scoring_tune_override_save_current");
 				if (script_exists(save_override_script)) {
 					var override_filename = scr_button_get_single_tune_override_target_filename();
-					script_execute(save_override_script, override_filename);
+					script_execute(save_override_script, override_filename, scr_button_get_selected_tune_uid());
 				}
 			}
 			show_debug_message("Notebeam zoom step: " + string(steps));
@@ -3051,15 +3010,25 @@
 
 	//CASE 9
 	/// @function scr_settings_OK(_ctx)
-	/// @description Open the selected MIDI devices (from settings window) and save player settings.
-	/// @reads global.midi_input_device, global.midi_output_device
+	/// @description Stop Workbench preview, open selected MIDI devices and save settings; invalidate a closed output.
+	/// @param {instance} [_ctx] Button context.
+	/// @returns {undefined}
+	/// @reads global.tune_picker, global.midi_input_device, global.midi_output_device, global.midi_output_readiness
+	/// @writes picker preview state, MIDI readiness/devices and saved player settings
+	/// @objects obj_tune_picker (read+write), button context
 	/// @callers scr_handle_button_click (button 9)
 	function scr_settings_OK(_ctx = noone)	{
 	//Set the choices that were made in the settings window.
 		var ctx = scr_button_get_ctx(_ctx);
 		if (ctx == noone) return;
 
+		if (variable_global_exists("tune_picker")) scr_tune_workbench_preview_stop(global.tune_picker);
 		midi_input_device_open(global.midi_input_device);
+		if (global.midi_output_device >= 0 && global.midi_output_device < midi_output_device_count()
+			&& !midi_output_device_is_open(global.midi_output_device)
+			&& global.midi_output_readiness.device == global.midi_output_device) {
+			MIDI_output_readiness_invalidate("MIDI output is being reopened.");
+		}
 		midi_output_device_open(global.midi_output_device);
 		if (script_exists(asset_get_index("scoring_player_settings_save_for_player"))) {
 			scoring_player_settings_save_for_player();
@@ -3080,12 +3049,7 @@
 			script_execute(_save_idx);
 		}
 
-		var _layer_name = "judge_settings_layer";
-		var _lid = layer_get_id(_layer_name);
-		if (_lid != -1) {
-			layer_set_visible(_lid, false);
-			instance_deactivate_layer(_lid);
-		}
+		ui_window_set_layer_open("judge_settings_layer", false);
 	}
 
 	/// @function scr_select_player(_ctx)
@@ -3155,9 +3119,7 @@
 		}
 
 		var deleted_summaries = 0;
-		var perf_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-			? scr_data_paths_get_category_root("performances")
-			: "datafiles/performances/";
+		var perf_root = scr_path("performances");
 		if (string_copy(perf_root, string_length(perf_root), 1) == "/") {
 			perf_root = string_copy(perf_root, 1, string_length(perf_root) - 1);
 		}
@@ -3287,20 +3249,41 @@
 		return "";
 	}
 
+	/// @function scr_button_get_selected_tune_uid()
+	/// @description Return the selected single-tune UID for persistent preference keys.
+	/// @returns {string} Selected tune UID, or "" for set editing/no tune.
+	/// @reads global.current_tune_uid, picker selection and view mode
+	/// @writes none
+	/// @objects obj_tune_picker
+	/// @callers scr_tune_bpm_change, scr_gracenote_override_change, scr_swing_mult_change, scr_notebeam_zoom_change
+	function scr_button_get_selected_tune_uid() {
+		var picker = instance_find(obj_tune_picker, 0);
+		if (picker != noone && string(scr_tune_picker_get_instance_var(picker, "view_mode", "tunes")) == "sets") {
+			return "";
+		}
+		var selection = scr_button_resolve_picker_selection();
+		if (is_struct(selection.entry)) {
+			return string(scr_button_struct_get(selection.entry, "tune_uid", ""));
+		}
+		return variable_global_exists("current_tune_uid") ? string(global.current_tune_uid) : "";
+	}
+
 	/// @function scr_button_build_tune_load_candidates(_library, _filename)
 	/// @description Build an ordered list of file paths to try when loading a tune by filename.
 	/// @returns Array of candidate path strings
 	/// @callers scr_tune_OK, scr_button_try_load_tune_candidate
 	function scr_button_build_tune_load_candidates(_library, _filename) {
 		var candidates = array_create(0);
-		var library_root = string(scr_button_struct_get(_library, "root", ""));
-		if (library_root != "") {
-			array_push(candidates, library_root + _filename);
-		}
-		array_push(candidates, "tunes/" + _filename);
-		array_push(candidates, (script_exists(asset_get_index("scr_data_paths_get_category_root"))
-			? scr_data_paths_get_category_root("tunes")
-			: "datafiles/tunes/") + _filename);
+			var source = "workspace";
+			var library_tunes = scr_button_struct_get(_library, "tunes", []);
+			for (var index = 0; index < array_length(library_tunes); index++) {
+				var entry = library_tunes[index];
+				if (string(scr_button_struct_get(entry, "filename", "")) == string(_filename)) {
+					source = string(scr_button_struct_get(entry, "source", "workspace"));
+					break;
+				}
+			}
+			array_push(candidates, scr_path(source == "builtin" ? "tunes_builtin" : "tunes") + _filename);
 		return candidates;
 	}
 
@@ -3364,7 +3347,7 @@
 	/// @callers scr_button_try_load_tune_candidate
 	function scr_button_apply_post_tune_load_ui(_button_label, _entry) {
 		if (is_string(_button_label) && layer_get_id(_button_label) != -1) {
-			layer_set_visible(_button_label, 0);
+			scr_hide_window(_button_label, noone);
 		}
 
 		var entry_title = scr_button_struct_get(_entry, "title", undefined);
@@ -3375,16 +3358,14 @@
 	}
 
 	/// @function scr_button_try_load_tune_candidate(_tryfile, _entry, _button_label, _force_tune_defaults)
-	/// @description Try to load a tune from the given file path; if successful, apply set item globals and update UI.
+	/// @description Load a manifest-backed tune from the given artifact path; if successful, apply set item globals and update UI.
 	/// @returns true if load succeeded, false otherwise
-	/// @reads global.tune (loaded tune instance)
-	/// @writes global.current_set, global.current_set_item_index, global.current_tune_filename, global.current_bpm, global.swing_mult, global.gracenote_override_ms
-	/// @objects obj_tune (reads tune_data after scr_tune_load_json)
+	/// @reads global.tune (loaded tune instance), selected library entry
+	/// @writes global.current_set, global.current_set_item_index, global.current_tune_filename, global.current_tune_uid, global.current_bpm, global.swing_mult, global.gracenote_override_ms
+	/// @objects obj_tune (reads tune_data after scr_tune_load_compiled_json)
 	/// @callers scr_tune_OK, scr_tune_reset_to_defaults
 	function scr_button_try_load_tune_candidate(_tryfile, _entry, _button_label, _force_tune_defaults = false) {
-		var _loaded = (is_struct(_entry) && scr_button_struct_get(_entry, "manifest_backed", false))
-			? scr_tune_load_compiled_json(_tryfile)
-			: scr_tune_load_json(_tryfile);
+		var _loaded = scr_tune_load_compiled_json(_tryfile);
 		if (!_loaded) return false;
 
 		var item = create_set_item(_tryfile);
@@ -3410,8 +3391,9 @@
 		var tune_key = string(scr_button_struct_get(_entry, "filename", ""));
 		if (tune_key == "") tune_key = _tryfile;
 		global.current_tune_filename = tune_key;
+		global.current_tune_uid = string(scr_button_struct_get(_entry, "tune_uid", ""));
 		if (!_force_tune_defaults && script_exists(asset_get_index("scoring_tune_override_apply_current"))) {
-			scoring_tune_override_apply_current(tune_key);
+			scoring_tune_override_apply_current(tune_key, global.current_tune_uid);
 			scr_button_struct_set(item, "bpm", global.current_bpm);
 			scr_button_struct_set(item, "swing_mult", global.swing_mult);
 			scr_button_struct_set(item, "gracenote_override_ms", global.gracenote_override_ms);
@@ -3441,12 +3423,21 @@
 
 			var save_override_script = asset_get_index("scoring_tune_override_save_current");
 			if (script_exists(save_override_script)) {
-				script_execute(save_override_script, tune_key);
+				script_execute(save_override_script, tune_key, global.current_tune_uid);
 			}
 
 			if (script_exists(asset_get_index("scr_tune_picker_sync_selected_entry_ui"))) {
 				scr_tune_picker_sync_selected_entry_ui();
 			}
+		}
+
+		scr_button_prepare_single_tune_playback_events();
+		var _ctx_tune_struct = { tune_data: loaded_tune_data };
+		if (is_struct(loaded_tune_data)) {
+			scr_playback_context_build_for_tune(_ctx_tune_struct);
+		}
+		if (is_undefined(gv_bind_from_loaded_tune) == false) {
+			gv_bind_from_loaded_tune();
 		}
 
 		scr_button_apply_post_tune_load_ui(_button_label, _entry);
@@ -3455,9 +3446,11 @@
 	
 	//CASE 10  THis OK button in the tune window locks in the selected 
 	/// @function scr_tune_OK(_ctx)
-	/// @description Confirm tune selection from picker: load the tune, apply globals, and hide the tune window.
-	/// @reads global.tune (after load)
-	/// @writes global.current_tune_filename
+	/// @description Confirm accepted tune selection after stopping preview; reject candidate gameplay handoff.
+	/// @param _ctx Button instance, or noone.
+	/// @returns {undefined}
+	/// @reads global.tune (after load), picker candidate mode
+	/// @writes global.current_tune_filename, picker candidate message and preview state
 	/// @objects obj_tune_picker (reads selection), obj_tune (after load)
 	/// @callers scr_handle_button_click (button 10)
 	function scr_tune_OK(_ctx = noone)	{
@@ -3477,6 +3470,14 @@
 
 		// --- Sets mode: arm global.active_set so scr_goto_playroom plays the whole set ---
 		var _ok_picker = instance_find(obj_tune_picker, 0);
+		if (_ok_picker != noone
+			&& bool(scr_tune_picker_get_instance_var(_ok_picker, "candidate_active", false))
+			&& string(scr_tune_picker_get_instance_var(_ok_picker, "view_mode", "tunes")) == "tunes") {
+			scr_tune_picker_set_instance_var(_ok_picker, "candidate_message", "Candidates can be audio-previewed, but cannot enter gameplay. Return to the library to select a tune.");
+			scr_button_inst_set(ctx, "button_label", saved_button_label);
+			return;
+		}
+		if (_ok_picker != noone) scr_tune_workbench_preview_stop(_ok_picker);
 		if (_ok_picker != noone && string(scr_tune_picker_get_instance_var(_ok_picker, "view_mode", "tunes")) == "sets") {
 			var _ok_slots = scr_tune_picker_get_instance_var(_ok_picker, "set_builder_slots", []);
 			if (array_length(_ok_slots) > 0) {
@@ -3501,7 +3502,7 @@
 					if (is_struct(_ok_entry)) {
 						var _ok_cands = scr_button_build_tune_load_candidates(_ok_lib, _ok_fname);
 						for (var _ok_ci = 0; _ok_ci < array_length(_ok_cands); _ok_ci++) {
-							if (scr_tune_load_json(_ok_cands[_ok_ci])) {
+							if (scr_tune_load_compiled_json(_ok_cands[_ok_ci])) {
 								global.current_tune_filename = _ok_fname;
 								break;
 							}
@@ -3587,10 +3588,10 @@
 	
 	//CASE 11
 	/// @function scr_button_prepare_single_tune_playback_events()
-	/// @description Rebuild global.playback_events from canonical tune_data using current BPM/swing/grace/count-in settings; fail fast when preprocessing yields no tune events.
+	/// @description Rebuild single-tune music with the shared run configuration, initialize structural starts and annotate playback ownership.
 	/// @returns {bool} true when non-empty events were rebuilt; false when the tune is unavailable or preprocessing fails
-	/// @reads global.tune, global.current_set, global.current_set_item_index, global.current_bpm, global.swing_mult, global.gracenote_override_ms
-	/// @writes global.playback_events
+	/// @reads global.tune, global.current_set, global.current_set_item_index, global.current_bpm, global.swing_mult, global.gracenote_override_ms, compiled structure bars
+	/// @writes global.playback_events, global.timeline_state.structural_measure_starts, ownership metadata on planned events
 	/// @objects obj_tune
 	/// @callers start_play, scr_tune_bpm_change
 	function scr_button_prepare_single_tune_playback_events() {
@@ -3620,20 +3621,18 @@
 			+ " count_in=" + string(scr_button_struct_get(effective, "count_in_measures", 0))
 			+ " mode=" + (_single_is_set_mode ? "set" : "single_virtual_set"));
 
+		var _compiled = scr_button_struct_get(tune_data, "compiled", undefined);
+		if (!is_struct(_compiled)) {
+			global.playback_events = [];
+			show_debug_message("ERROR: Playback preparation requires a compiled manifest-backed tune.");
+			return false;
+		}
 		var _authored = scr_button_struct_get(tune_data, "authored", {});
-		var tune_events = variable_struct_exists(tune_data, "compiled")
-			&& is_struct(scr_button_struct_get(tune_data, "compiled", undefined))
-			? run_build(scr_button_struct_get(tune_data, "compiled", {}), {
-				bpm: bpm_override,
-				base_midi: 55,
-				default_channel: 2,
-				gracenote_override_ms: real(scr_button_struct_get(effective, "gracenote_override_ms", 0)),
-				pointing_id: string(scr_button_struct_get(_authored, "pointing_id", "written")),
-				pulse_id: string(scr_button_struct_get(_authored, "pulse_id",
-					scr_button_struct_get(_authored, "pulse_profile_id", ""))),
-				grouping_id: string(scr_button_struct_get(_authored, "grouping_id", ""))
-			})
-			: scr_preprocess_tune(tune_data, overrides);
+		var tune_events = run_build(_compiled, run_build_single_config(_authored, {
+			bpm: overrides.bpm,
+			swing_mult: overrides.swing_mult,
+			gracenote_override_ms: real(scr_button_struct_get(effective, "gracenote_override_ms", 0))
+		}));
 		if (!is_array(tune_events) || array_length(tune_events) <= 0) {
 			global.playback_events = [];
 			show_debug_message("ERROR: Playback preparation produced no tune events.");
@@ -3722,6 +3721,12 @@
 			return real(scr_button_struct_get(a, "time", 0)) - real(scr_button_struct_get(b, "time", 0));
 		});
 
+		// Ownership consumes the canonical structural cache, so build it before
+		// annotation rather than waiting for the later timeline-bind pass.
+		if (!_single_is_set_mode && !is_undefined(gv_score_plan_prebuild_single_tune)) {
+			gv_score_plan_prebuild_single_tune(merged);
+		}
+
 		var _own_stats = scr_button_apply_event_ownership_metadata(merged);
 		var _relabel_stats = scr_button_canonicalize_event_measure_labels(merged);
 		show_debug_message("[OWNERSHIP] base annotate events=" + string(scr_button_struct_get(_own_stats, "events", 0))
@@ -3748,17 +3753,23 @@
 			global.playback_context.segments[0].bpm = real(bpm_override);
 			scr_button_bpm_debug_log("[CONTEXT-SYNC] updated playback_context.segments[0].bpm to " + string(bpm_override));
 		}
+
+		if (variable_global_exists("timeline_state") && is_struct(global.timeline_state)) {
+			gv_bind_from_loaded_tune();
+		}
 		
 		return true;
 	}
 
 	/// @function start_play()
-	/// @description Open MIDI devices, start MIDI polling, activate playback_events, bind timeline.
-	/// @reads global.midi_output_device, global.midi_input_device, global.tune, global.timeline_cfg, global.selected_player_tune_channel, global.playback_events, global.loop_mode_enabled, global.playback_context
-	/// @writes global.selected_player_tune_channel, global.timeline_cfg.tune_channel/player_channels, global.loop_runtime_active, global.loop_runtime_current_iteration, global.playback_events_active
-	/// @objects obj_tune (checks is_loaded)
+	/// @description Stop Workbench preview, open MIDI devices, start MIDI polling, activate playback_events and bind timeline.
+	/// @returns {undefined}
+	/// @reads global.tune_picker, global.midi_output_device, global.midi_input_device, global.tune, global.timeline_cfg, global.selected_player_tune_channel, global.playback_events, global.loop_mode_enabled, global.playback_context
+	/// @writes picker preview state, global.selected_player_tune_channel, global.timeline_cfg.tune_channel/player_channels, global.loop_runtime_active, global.loop_runtime_current_iteration, global.playback_events_active
+	/// @objects obj_tune (checks is_loaded), obj_tune_picker (read+write)
 	/// @callers scr_handle_button_click (button 11)
 	function start_play() {
+		if (variable_global_exists("tune_picker")) scr_tune_workbench_preview_stop(global.tune_picker);
 		midi_output_device_open(global.midi_output_device);
 		midi_input_device_open(global.midi_input_device);
 		MIDI_start_manual_check_messages();
@@ -3897,17 +3908,11 @@
 	//CASE 12
 	//Regenerate Tune Library (manual trigger)
 	/// @function scr_regenerate_tune_library()
-	/// @description Rescan tunes folder, rebuild tune_library.json, reload into global, and refresh picker.
+	/// @description Rescan workspace and built-in manifests, reload global library, and refresh picker.
 	/// @writes global.tune_library
 	/// @objects obj_tune_picker (refreshes visible rows)
 	/// @callers scr_handle_button_click (button 12)
 	function scr_regenerate_tune_library(){
-		var _tune_root = script_exists(asset_get_index("scr_tune_library_get_runtime_root"))
-			? scr_tune_library_get_runtime_root()
-			: (script_exists(asset_get_index("scr_data_paths_get_category_root"))
-				? scr_data_paths_get_category_root("tunes")
-				: "datafiles/tunes/");
-		scr_build_tune_library(_tune_root);
 		var library = scr_load_tune_library();
 		global.tune_library = library;
 		var picker = instance_find(obj_tune_picker, 0);
@@ -4014,17 +4019,7 @@
 	/// @writes  none (controls layer visibility via layer_set_visible / instance_activate_layer)
 	/// @callers scr_handle_button_click (case 29)
 	function scr_toggle_loop_score_overview(_ctx = noone) {
-		var _layer_id = layer_get_id("loop_score_overview_layer");
-		if (_layer_id == -1) {
+		if (!ui_window_toggle("loop_score_overview_layer")) {
 			show_debug_message("[loop_score_overview] Layer not found: loop_score_overview_layer");
-			return;
-		}
-		var _cur_vis = layer_get_visible(_layer_id);
-		var _new_vis = !_cur_vis;
-		layer_set_visible(_layer_id, _new_vis);
-		if (_new_vis) {
-			instance_activate_layer(_layer_id);
-		} else {
-			instance_deactivate_layer(_layer_id);
 		}
 	}

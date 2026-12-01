@@ -85,6 +85,14 @@ function event_history_add(_event_struct) {
         variable_struct_set(_event_struct, "loop_iteration", max(0, loop_iter));
     }
 
+    // run_ref is stamped with iteration 0 at build time (§2.2); fold in the actual loop pass here
+    // so scoring/replay/post-play review identity reflects which iteration was actually played.
+    if (is_struct(_event_struct) && variable_struct_exists(_event_struct, "run_ref")) {
+        var _iter = variable_struct_exists(_event_struct, "loop_iteration")
+            ? real(variable_struct_get(_event_struct, "loop_iteration")) : 0;
+        _event_struct[$ "run_ref"] = tune_uid_run_ref_with_iteration(_event_struct[$ "run_ref"], _iter);
+    }
+
     array_push(global.EVENT_HISTORY, _event_struct);
     
     // Optional: Log to debug output if needed for real-time monitoring
@@ -542,10 +550,7 @@ function event_history_normalize_tune_filename(_filename_or_path) {
 
     path = string_replace_all(path, "\\", "/");
     var lower = string_lower(path);
-    var markers = ["datafiles/tunes/", "tunes/"];
-    if (script_exists(asset_get_index("scr_data_paths_get_category_root"))) {
-        array_push(markers, string_lower(scr_data_paths_get_category_root("tunes")));
-    }
+    var markers = [string_lower(scr_path("tunes")), string_lower(scr_path("tunes_builtin"))];
 
     for (var i = 0; i < array_length(markers); i++) {
         var marker = markers[i];
@@ -593,9 +598,7 @@ function event_history_format_play_date(_stamp) {
 /// @function event_history_get_tune_history_index_path()
 /// @description Path for the persistent tune-library history index.
 function event_history_get_tune_history_index_path() {
-    var perf_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var perf_root = scr_path("performances");
     return perf_root + "tune_history_index.json";
 }
 
@@ -611,9 +614,14 @@ function event_history_default_tune_history_index() {
 }
 
 /// @function event_history_load_tune_history_index()
-/// @description Read the persistent tune-library history index if it exists.
+/// @description Read the persistent tune-library history index, creating an empty one on disk when absent.
 function event_history_load_tune_history_index() {
     var filepath = event_history_get_tune_history_index_path();
+    if (!file_exists(filepath)) {
+        var _default_index = event_history_default_tune_history_index();
+        event_history_store_tune_history_index(_default_index);
+        return _default_index;
+    }
     var file = file_text_open_read(filepath);
     if (file < 0) {
         return event_history_default_tune_history_index();
@@ -654,9 +662,7 @@ function event_history_load_tune_history_index() {
 function event_history_store_tune_history_index(_index) {
     if (!is_struct(_index)) return false;
 
-    var folder = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var folder = scr_path("performances");
     if (string_copy(folder, string_length(folder), 1) == "/") {
         folder = string_copy(folder, 1, string_length(folder) - 1);
     }
@@ -786,9 +792,7 @@ function event_history_get_export_info(_timestamp = "") {
         timestamp = event_history_format_timestamp();
     }
 
-    var perf_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var perf_root = scr_path("performances");
     var folder = perf_root + clean_tune;
     var base_name = clean_tune + "_" + timestamp + "_" + string(bpm) + "_" + swing + "_" + string(grace_override_ms);
     var export_include_game_events = variable_global_exists("EVENT_HISTORY_EXPORT_INCLUDE_GAME_EVENTS")
@@ -1147,16 +1151,8 @@ function event_history_build_structure_debug_snapshot(_entry_limit = 80, _beat_l
 /// @reads global.timeline_state (via event_history_build_summary_player_spans)
 /// @callers scr_button_scripts or scr_tune_scripts (end-of-tune export)
 function event_history_export_summary_json(_filename_or_path, _export_info = undefined) {
-    var filepath = _filename_or_path;
-    if (script_exists(asset_get_index("scr_data_paths_resolve_datafiles_path"))) {
-        filepath = scr_data_paths_resolve_datafiles_path(filepath);
-    }
-    if (string_pos("datafiles/", filepath) != 1 && string_pos("/", filepath) == 0) {
-        var base_root = script_exists(asset_get_index("scr_data_paths_get_primary_root"))
-            ? scr_data_paths_get_primary_root()
-            : "datafiles/";
-        filepath = base_root + filepath;
-    }
+    var filepath = string(_filename_or_path);
+    if (string_pos("/", filepath) == 0) filepath = scr_path("exports") + filepath;
 
     var export_info = is_struct(_export_info)
         ? _export_info
@@ -1302,11 +1298,7 @@ function event_history_export_summary_json(_filename_or_path, _export_info = und
     file_text_write_string(file, json_stringify(payload));
     file_text_close(file);
 
-    var resolved_path = filepath;
-    if (string_pos("datafiles/", filepath) == 1) {
-        resolved_path = working_directory + filepath;
-    }
-    show_debug_message("✓ Exported review summary to: " + resolved_path);
+    show_debug_message("✓ Exported review summary to: " + filepath);
     return true;
 }
 
@@ -1492,9 +1484,7 @@ function event_history_load_recent_summaries(_clean_tune, _bpm, _swing, _max_cou
         return results;
     }
 
-    var perf_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var perf_root = scr_path("performances");
     var folder = perf_root + clean_tune;
     if (!directory_exists(folder)) {
         return results;
@@ -1649,22 +1639,14 @@ function event_history_enrich(_events) {
 
 /// @function event_history_export_csv(_filename_or_path)
 /// @description Write entire event history to a CSV file.
-/// @param _filename_or_path Filename ("event_history.csv") or full path ("datafiles/...")
+/// @param _filename_or_path Filename under exports, or an absolute path.
 /// @returns (none)
 /// @reads global.EVENT_HISTORY, global.EVENT_RUNTIME_PLAYER, global.EVENT_RUNTIME_PLANNED, global.EVENT_HISTORY_EXPORT_INCLUDE_GAME_EVENTS
 /// @callers scr_button_scripts (end-of-tune export)
 
 function event_history_export_csv(_filename_or_path) {
-    var filepath = _filename_or_path;
-    if (script_exists(asset_get_index("scr_data_paths_resolve_datafiles_path"))) {
-        filepath = scr_data_paths_resolve_datafiles_path(filepath);
-    }
-    if (string_pos("datafiles/", filepath) != 1 && string_pos("/", filepath) == 0) {
-        var base_root = script_exists(asset_get_index("scr_data_paths_get_primary_root"))
-            ? scr_data_paths_get_primary_root()
-            : "datafiles/";
-        filepath = base_root + filepath;
-    }
+    var filepath = string(_filename_or_path);
+    if (string_pos("/", filepath) == 0) filepath = scr_path("exports") + filepath;
     var file = file_text_open_write(filepath);
     
     if (file == -1) {

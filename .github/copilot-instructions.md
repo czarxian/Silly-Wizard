@@ -7,6 +7,10 @@ A GameMaker (GML) bagpipe practice game. The player performs on a MIDI chanter; 
 - **`WORKSPACE_MAP.md`** — primary navigation guide. Contains: architectural constraints, key scripts, global-state inventory, struct schemas, UI architecture, playback callback flow. **Read this before planning any change.**
 - **`PROJECT_PLAN.md`** — implementation log and pending work items.
 
+## Runtime validation rule
+- Coding agents must not attempt to locate or execute GameMaker, Igor, or any GameMaker runtime/IDE executable.
+- If a phase requires runtime regeneration or validation, instruct the user to run the project manually. Do not probe the environment for these executables or attempt to execute them.
+
 ## Key architectural constraints
 - **No GameMaker `ds_*` data structures.** Use structs for key-value data and plain arrays for sequences. This is a hard project constraint.
 - **Prefer reuse over creation.** If a global, struct shape, or function already exists for a purpose, use it. Check `@reads`/`@writes`/`@callers` tags (greppable) to understand data flow.

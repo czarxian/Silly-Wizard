@@ -81,71 +81,7 @@ if (variable_global_exists("pending_layer_mode")) {
 		}
 
 		if (_room_ok) {
-			var _main_layer_id = layer_get_id("main_menu_layer");
-			var _settings_layer_id = layer_get_id("settings_window_layer");
-			var _tune_layer_id = layer_get_id("tune_window_layer");
-			var _gameplay_layer_id = layer_get_id("gameplay_layer");
-			var _current_note_layer_id = layer_get_id("current_note_layer");
-			var _judge_settings_layer_id = layer_get_id("judge_settings_layer");
-			var _player_window_layer_id = layer_get_id("player_window_layer");
-
-			switch (_mode) {
-				case "play":
-					if (_main_layer_id != -1) {
-						layer_set_visible(_main_layer_id, false);
-						instance_deactivate_layer(_main_layer_id);
-					}
-					if (_settings_layer_id != -1) {
-						layer_set_visible(_settings_layer_id, false);
-						instance_deactivate_layer(_settings_layer_id);
-					}
-					if (_tune_layer_id != -1) {
-						layer_set_visible(_tune_layer_id, false);
-						instance_deactivate_layer(_tune_layer_id);
-					}
-					if (_current_note_layer_id != -1) {
-						layer_set_visible(_current_note_layer_id, false);
-						instance_deactivate_layer(_current_note_layer_id);
-					}
-					if (_judge_settings_layer_id != -1) {
-						layer_set_visible(_judge_settings_layer_id, false);
-						instance_deactivate_layer(_judge_settings_layer_id);
-					}
-					if (_player_window_layer_id != -1) {
-						layer_set_visible(_player_window_layer_id, false);
-						instance_deactivate_layer(_player_window_layer_id);
-					}
-					if (_gameplay_layer_id != -1) {
-						// Force a visibility refresh in destination room so gameplay anchors wake up reliably.
-						layer_set_visible(_gameplay_layer_id, false);
-						layer_set_visible(_gameplay_layer_id, true);
-						instance_activate_layer(_gameplay_layer_id);
-					}
-				break;
-
-				case "main":
-					if (_main_layer_id != -1) {
-						layer_set_visible(_main_layer_id, true);
-						instance_activate_layer(_main_layer_id);
-					}
-					if (_settings_layer_id != -1) {
-						layer_set_visible(_settings_layer_id, false);
-						instance_deactivate_layer(_settings_layer_id);
-					}
-					if (_tune_layer_id != -1) {
-						layer_set_visible(_tune_layer_id, false);
-						instance_deactivate_layer(_tune_layer_id);
-					}
-					if (_gameplay_layer_id != -1) {
-						layer_set_visible(_gameplay_layer_id, false);
-						instance_deactivate_layer(_gameplay_layer_id);
-					}
-					if (_current_note_layer_id != -1) {
-						layer_set_visible(_current_note_layer_id, false);
-						instance_deactivate_layer(_current_note_layer_id);
-					}
-				break;
-			}
+			ui_window_apply_room_mode(_mode);
 
 			global.pending_layer_mode = "";
 			if (variable_global_exists("pending_layer_room")) {
@@ -206,9 +142,9 @@ if (keyboard_check_pressed(ord("O"))) {
 	}
 }
 
-// ── DEV: P = shadow-diff the GML ABC parser against exported tune.json ──────
+// ── DEV: P = validate greenfield tune-pipeline fixtures ────────────────────
 if (keyboard_check_pressed(ord("P"))) {
-	tune_shadow_diff_all();
+	tune_pipeline_validate_fixtures();
 }
 
 // ── DEV: N = compile staged ABC into tune folders (never touches legacy .json) ────

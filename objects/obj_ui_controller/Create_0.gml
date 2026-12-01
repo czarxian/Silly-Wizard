@@ -40,6 +40,8 @@ if (!variable_global_exists("ui_layer_names")) {
 	}
 }
 
+ui_window_state_init();
+
 // Initialize ui_assets only once
 if (!variable_global_exists("ui_assets")) {
     global.ui_assets = [];
@@ -61,6 +63,7 @@ if (!variable_global_exists("ui_fields")) {
 	global.tune_selection = -1;
 	global.selected_tune_time_sig = ""; // Time signature of tune currently selected in picker (before OK clicked)
 	global.tune_library = { tunes: [] };
+	global.current_tune_uid = "";
 	global.gameinfo_title = ["No tune selected"]; // field_target for obj_gameinfo_win_title
 	global.count_in_measures = 0;
 

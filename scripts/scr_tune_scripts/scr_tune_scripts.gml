@@ -305,10 +305,13 @@ function timing_calibration_get_session_commit_on_close() {
 }
 
 /// @function timing_calibration_close_session(_commit)
-/// @description End the calibration session, restoring snapshot offsets when canceled.
-/// @param _commit Bool true to keep current values, false to restore snapshot
-/// @returns Bool success
-/// @writes global.timeline_cfg.audio_output_offset_ms, global.timeline_cfg.visual_alignment_offset_ms, global.timing_calibration.calibration_session
+/// @description End calibration, release its active note, and restore snapshot offsets when canceled.
+/// @param {bool} _commit True to keep current values, false to restore the snapshot.
+/// @returns {bool} Success.
+/// @reads global.timing_calibration, MIDI output identity
+/// @writes global.timeline_cfg offsets, global.timing_calibration, MIDI output and debug output
+/// @objects none
+/// @callers ui_window_apply_layer_state
 function timing_calibration_close_session(_commit) {
     var state = timing_calibration_ensure_state();
     var session = state.calibration_session;
@@ -316,14 +319,7 @@ function timing_calibration_close_session(_commit) {
 
     // Always stop any running preview loop when leaving the calibration window.
     var preview = state.calibration_preview;
-    if (is_struct(preview) && bool(preview.active ?? false)) {
-        var output_count = midi_output_device_count();
-        var output_idx = variable_global_exists("midi_output_device") ? floor(real(global.midi_output_device)) : 0;
-        if (output_count > 0) {
-            output_idx = clamp(output_idx, 0, output_count - 1);
-            midi_output_message_send_short(output_idx, 128 + floor(real(preview.channel ?? 0)), floor(real(preview.note ?? 69)), 0);
-        }
-    }
+    timing_calibration_release_preview_note(preview);
     preview.active = false;
     preview.loop_active = false;
     preview.note_off_due_ms = 0;
@@ -431,10 +427,36 @@ function timing_calibration_save_current_profile() {
     return true;
 }
 
+/// @function timing_calibration_release_preview_note(_preview)
+/// @description Release the calibration note on the output where it was started.
+/// @param {struct} _preview Calibration preview state.
+/// @returns {bool} Whether there was no active note or its note-off was sent.
+/// @reads MIDI output identity and calibration preview state
+/// @writes MIDI output, calibration preview state and debug output
+/// @objects none
+/// @callers timing_calibration_close_session, timing_calibration_start_preview_click, timing_calibration_step_preview_click
+function timing_calibration_release_preview_note(_preview) {
+    if (!is_struct(_preview) || !bool(_preview.active ?? false)) return true;
+    var output_idx = _preview.output_device;
+    var available = output_idx >= 0 && output_idx < midi_output_device_count()
+        && midi_output_device_name(output_idx) == _preview.output_device_name
+        && midi_output_device_is_open(output_idx);
+    if (available) {
+        midi_output_message_send_short(output_idx, 128 + floor(real(_preview.channel)), floor(real(_preview.note)), 0);
+    } else {
+        show_debug_message("[CALIBRATION] Preview note-off could not be sent; its MIDI output is unavailable.");
+    }
+    _preview.active = false;
+    return available;
+}
+
 /// @function timing_calibration_start_preview_click()
-/// @description Toggle a continuous preview click loop for the current calibration mode.
-/// @returns Bool true when loop is running, false when stopped or unavailable
-/// @writes global.timing_calibration.calibration_preview
+/// @description Toggle the calibration click loop on the shared ready MIDI output.
+/// @returns {bool} True when loop is running, false when stopped or unavailable.
+/// @reads global.midi_output_readiness, global.MIDI_chanter, calibration state and offsets
+/// @writes global.timing_calibration, MIDI output device/message state, debug output
+/// @objects none
+/// @callers scr_calibration_test_preview
 function timing_calibration_start_preview_click() {
     var state = timing_calibration_ensure_state();
     var preview = state.calibration_preview;
@@ -442,9 +464,8 @@ function timing_calibration_start_preview_click() {
         preview = { active: false, loop_active: false, note: 69, channel: 0, velocity: 110, note_off_due_ms: 0, next_note_on_ms: 0, last_impact_ms: 0, impact_seq: 0, visual_last_impact_ms: 0, visual_next_impact_ms: 0, visual_impact_seq: 0, interval_ms: 900, pulse_ms: 35 };
     }
 
-    var output_count = midi_output_device_count();
-    if (output_count <= 0) {
-        state.last_message = "Preview unavailable: no MIDI output devices found.";
+    if (bool(preview.loop_active ?? false)) {
+        var released = timing_calibration_release_preview_note(preview);
         preview.active = false;
         preview.loop_active = false;
         preview.note_off_due_ms = 0;
@@ -455,37 +476,20 @@ function timing_calibration_start_preview_click() {
         preview.visual_next_impact_ms = 0;
         preview.visual_impact_seq = 0;
         state.calibration_preview = preview;
+        state.last_message = released ? "Calibration test stopped." : "Calibration note-off could not be sent; output unavailable.";
+        scoring_calibration_debug_log("[PREVIEW] stopped out='" + string(preview.output_device_name) + "'");
         return false;
     }
 
-    var output_idx = variable_global_exists("midi_output_device") ? floor(real(global.midi_output_device)) : 0;
-    output_idx = clamp(output_idx, 0, output_count - 1);
-    global.midi_output_device = output_idx;
-    global.midi_output_device_name = midi_output_device_name(output_idx);
-    midi_output_device_open(output_idx);
-    // Try to clear lingering notes on common preview channels before (re)starting.
+    var blocked = MIDI_output_readiness_reason();
+    if (blocked != "") {
+        state.last_message = "Calibration test unavailable: " + blocked;
+        show_debug_message("[CALIBRATION] " + state.last_message);
+        return false;
+    }
+    var output_idx = global.midi_output_readiness.device;
     midi_output_message_send_short(output_idx, 176 + 0, 123, 0);
     midi_output_message_send_short(output_idx, 176 + 9, 123, 0);
-
-    if (bool(preview.loop_active ?? false)) {
-        // Stop loop and ensure no note remains active.
-        if (bool(preview.active ?? false)) {
-            midi_output_message_send_short(output_idx, 128 + floor(real(preview.channel ?? 0)), floor(real(preview.note ?? 69)), 0);
-        }
-        preview.active = false;
-        preview.loop_active = false;
-        preview.note_off_due_ms = 0;
-        preview.next_note_on_ms = 0;
-        preview.last_impact_ms = 0;
-        preview.impact_seq = 0;
-        preview.visual_last_impact_ms = 0;
-        preview.visual_next_impact_ms = 0;
-        preview.visual_impact_seq = 0;
-        state.calibration_preview = preview;
-        state.last_message = "Calibration test stopped.";
-        scoring_calibration_debug_log("[PREVIEW] stopped out='" + string(global.midi_output_device_name) + "'");
-        return false;
-    }
 
     var mode_idx = timing_calibration_get_current_mode_index();
     var canonical_note = (mode_idx == 0) ? "e" : "a";
@@ -493,6 +497,8 @@ function timing_calibration_start_preview_click() {
     var note = is_undefined(mapped_note) ? ((mode_idx == 0) ? 64 : 69) : floor(real(mapped_note));
     preview.active = false;
     preview.loop_active = true;
+    preview.output_device = output_idx;
+    preview.output_device_name = global.midi_output_readiness.device_name;
     preview.note = floor(real(note));
     preview.channel = 0;
     preview.velocity = 110;
@@ -518,17 +524,25 @@ function timing_calibration_start_preview_click() {
 }
 
 /// @function timing_calibration_step_preview_click()
-/// @description Tick the continuous preview loop and send note-on/off events at the loop cadence.
-/// @returns Bool true while preview loop or note gate is active
+/// @description Tick calibration's preview loop while the shared MIDI output remains ready.
+/// @returns {bool} True while preview loop or note gate is active.
+/// @reads global.timing_calibration, global.midi_output_readiness, global.MIDI_chanter, calibration offsets
+/// @writes global.timing_calibration, MIDI output and debug output
+/// @objects none
+/// @callers obj_game_controller Begin Step
 function timing_calibration_step_preview_click() {
     var state = timing_calibration_ensure_state();
     var preview = state.calibration_preview;
     if (!is_struct(preview)) return false;
     if (!bool(preview.loop_active ?? false) && !bool(preview.active ?? false)) return false;
 
-    var output_count = midi_output_device_count();
-    if (output_count <= 0) {
-        preview.active = false;
+    var blocked = MIDI_output_readiness_reason();
+    if (blocked != "" || preview.output_device != global.midi_output_readiness.device
+        || preview.output_device_name != global.midi_output_readiness.device_name) {
+        var released = timing_calibration_release_preview_note(preview);
+        state.last_message = "Calibration test stopped: MIDI output changed or became unavailable."
+            + (released ? "" : " Note-off could not be sent.");
+        show_debug_message("[CALIBRATION] " + state.last_message);
         preview.loop_active = false;
         preview.note_off_due_ms = 0;
         preview.next_note_on_ms = 0;
@@ -541,8 +555,7 @@ function timing_calibration_step_preview_click() {
         return false;
     }
 
-    var output_idx = variable_global_exists("midi_output_device") ? floor(real(global.midi_output_device)) : 0;
-    output_idx = clamp(output_idx, 0, output_count - 1);
+    var output_idx = preview.output_device;
 
     var offsets = timing_calibration_get_current_offsets();
     var audio_sched_offset_ms = real(variable_struct_exists(offsets, "audio_output_offset_ms") ? variable_struct_get(offsets, "audio_output_offset_ms") : 0);
@@ -1022,15 +1035,17 @@ function timing_calibration_should_suppress_midi_thru() {
 }
 
 /// @function timing_calibration_start_midi_loopback(_trials)
-/// @description Start internal MIDI loopback calibration test (loopMIDI roundtrip) and capture per-trial latency.
-/// @param _trials Number of loopback trials
-/// @returns Bool started
-/// @writes global.timing_calibration.midi_loopback, global.timing_calibration.calibration_logs
+/// @description Start internal MIDI loopback calibration.
+/// @param {real} _trials Number of loopback trials.
+/// @returns {bool} Whether the test started.
+/// @reads global.midi_output_readiness, MIDI devices and calibration state
+/// @writes global.midi_output_readiness, global.timing_calibration.midi_loopback, global.timing_calibration.calibration_logs, MIDI devices
+/// @objects none
+/// @callers calibration UI and timing_calibration_dev_run_midi_loopback
 function timing_calibration_start_midi_loopback(_trials = 20) {
     var state = timing_calibration_ensure_state();
     var trials = max(1, floor(real(_trials)));
     var ports = timing_calibration_find_loopmidi_devices();
-
     if (!bool(ports.found_loop_input ?? false) || !bool(ports.found_loop_output ?? false)) {
         show_debug_message("[CAL_LOOPBACK] warning: loopMIDI port(s) not found; using currently selected devices."
             + " | found_in=" + string(bool(ports.found_loop_input ?? false))
@@ -1088,6 +1103,11 @@ function timing_calibration_start_midi_loopback(_trials = 20) {
     global.midi_input_device = state.midi_loopback.loop_input_device;
     global.midi_output_device = state.midi_loopback.loop_output_device;
     midi_input_device_open(global.midi_input_device);
+    if (global.midi_output_readiness.device == global.midi_output_device
+        && global.midi_output_device >= 0 && global.midi_output_device < midi_output_device_count()
+        && !midi_output_device_is_open(global.midi_output_device)) {
+        MIDI_output_readiness_invalidate("MIDI output is being reopened by calibration.");
+    }
     midi_output_device_open(global.midi_output_device);
     MIDI_enable_manual_polling();
     if (midi_input_device_count() > 0 && global.midi_input_device >= 0 && global.midi_input_device < midi_input_device_count()) {
@@ -1370,14 +1390,16 @@ function timing_calibration_dev_run_midi_loopback(_trials = 20) {
 }
 
 /// @function timing_calibration_start_external_audio_loopback(_trials)
-/// @description Start external audio loopback pulse runner (MIDI note pulses out, auto-detects onset from line-in audio).
-/// @param _trials Number of pulse trials
-/// @returns Bool started
-/// @writes global.timing_calibration.external_audio_loopback, global.timing_calibration.calibration_logs
+/// @description Start external audio loopback calibration.
+/// @param {real} _trials Number of pulse trials.
+/// @returns {bool} Whether the test started.
+/// @reads MIDI devices and calibration state
+/// @writes global.timing_calibration.external_audio_loopback, global.timing_calibration.calibration_logs, MIDI devices and recorder
+/// @objects none
+/// @callers calibration UI and timing_calibration_dev_run_external_audio_loopback
 function timing_calibration_start_external_audio_loopback(_trials = 20) {
     var state = timing_calibration_ensure_state();
     var trials = max(1, floor(real(_trials)));
-
     // Start audio recording from input device (typically line-in from loopback cable)
     var audio_rec_index = -1;
     if (audio_get_recorder_count() > 0) {
@@ -2586,9 +2608,7 @@ function timing_calibration_capture_jitter_summary() {
 /// @writes filesystem (creates performances directory when missing)
 /// @callers perf_run_summary_append_latest
 function perf_run_summary_get_performances_root() {
-    var root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var root = scr_path("performances");
     if (string_copy(root, string_length(root), 1) != "/") {
         root += "/";
     }
@@ -2705,9 +2725,7 @@ function midi_to_letter(_midi_note, _channel = -1) {
 /// @writes filesystem (creates debug directory when missing)
 /// @callers diag_log_append_line, perf_diag_emit
 function diag_log_get_debug_root() {
-    var log_dir = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("debug")
-        : "datafiles/debug/";
+    var log_dir = scr_path("debug");
     if (string_copy(log_dir, string_length(log_dir), 1) != "/") {
         log_dir += "/";
     }
@@ -2814,29 +2832,38 @@ function diag_session_get_run_uuid() {
     return string(global.DIAG_SESSION_RUN_UUID);
 }
 
+/// @function diag_file_logging_enabled()
+/// @description Return whether the performance diagnostic file gate permits file logging.
+/// @returns {bool} True when file logging is enabled or the gate has not been initialized.
+/// @reads global.PERF_DIAG_FILE_LOG_ENABLED
+/// @writes none
+/// @objects none
+/// @callers diag_session_marker_write, diag_log_append_line, perf_diag_emit, gv_draw_timeline_canvas_overlay
+function diag_file_logging_enabled() {
+    return !variable_global_exists("PERF_DIAG_FILE_LOG_ENABLED")
+        || bool(global.PERF_DIAG_FILE_LOG_ENABLED);
+}
+
 /// @function diag_session_marker_write(_kind, _play_id)
-/// @description Append an explicit startup/play marker JSONL line with resolved runtime paths for unambiguous run tracing.
+/// @description Append an explicit startup/play marker JSONL line with resolved filesystem roots; skip active-play markers when diagnostic file logging is disabled.
 /// @param {string} _kind Marker kind (for example "startup" or "play_start")
 /// @param {real} _play_id Optional play identifier; pass -1 when not applicable
 /// @returns {bool} True when marker write succeeded
-/// @reads global.DIAG_SESSION_RUN_UUID
+/// @reads global.DIAG_SESSION_RUN_UUID, global.tune_scheduler_active, global.PERF_DIAG_FILE_LOG_ENABLED
 /// @writes file at <user_data_root>/debug/session_markers.jsonl
 /// @objects none
 /// @callers obj_game_controller Create_0, tune_start
 function diag_session_marker_write(_kind, _play_id = -1) {
+    if (variable_global_exists("tune_scheduler_active") && bool(global.tune_scheduler_active)
+        && !diag_file_logging_enabled()) return false;
+
     var kind = string(_kind ?? "");
     if (kind == "") kind = "unknown";
 
-    var user_root = script_exists(asset_get_index("scr_data_paths_get_user_data_root"))
-        ? scr_data_paths_get_user_data_root()
-        : "datafiles/";
-    var content_root = script_exists(asset_get_index("scr_data_paths_get_content_root"))
-        ? scr_data_paths_get_content_root()
-        : user_root;
+    var user_root = scr_path("data");
+    var content_root = scr_path("tunes");
 
-    var debug_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("debug")
-        : (user_root + "debug/");
+    var debug_root = scr_path("debug");
 
     if (string_copy(debug_root, string_length(debug_root), 1) != "/") {
         debug_root += "/";
@@ -2853,7 +2880,9 @@ function diag_session_marker_write(_kind, _play_id = -1) {
         working_directory: working_directory,
         program_directory: program_directory,
         user_data_root: user_root,
-        content_root: content_root
+        content_root: content_root,
+        tune_workspace: scr_path("tunes"),
+        tune_builtin_root: scr_path("tunes_builtin")
     };
 
     var path = debug_root + "session_markers.jsonl";
@@ -2996,15 +3025,16 @@ function diag_log_rotate_if_needed(_log_path) {
 }
 
 /// @function diag_log_append_line(_line, _file_name, _mirror_output, _output_prefix)
-/// @description Shared append writer for diagnostics; writes one JSONL record per line and optionally mirrors raw text to Output.
+/// @description Shared diagnostic writer; optionally mirrors Output and gates perf files and active-play file writes independently.
 /// @param {string} _line Line text to write
 /// @param {string} _file_name File name under debug root (ignored when empty)
 /// @param {bool} _mirror_output Whether to also emit to Output window
 /// @param {string} _output_prefix Prefix used only for Output window display
 /// @returns {bool} True when write attempted successfully
-/// @reads none
-/// @writes file at <primary_data_root>/debug/<_file_name>
-/// @callers perf_diag_emit, scr_button_bpm_debug_log, scoring_calibration_debug_log
+/// @reads global.PERF_DIAG_FILE_LOG_ENABLED, global.tune_scheduler_active
+/// @writes optional Output and file at <primary_data_root>/debug/<_file_name>
+/// @objects none
+/// @callers perf_diag_emit, scr_button_bpm_debug_log, scoring_calibration_debug_log, gv_tune_structure_refresh_model_from_measure_nav, gv_draw_timeline_canvas_overlay
 function diag_log_append_line(_line, _file_name, _mirror_output = false, _output_prefix = "") {
     var msg = string(_line);
     if (msg == "") return false;
@@ -3015,6 +3045,9 @@ function diag_log_append_line(_line, _file_name, _mirror_output = false, _output
 
     var file_name = string(_file_name);
     if (file_name == "") return false;
+    if (!diag_file_logging_enabled()
+        && (file_name == "perf_benchmark.log"
+            || (variable_global_exists("tune_scheduler_active") && bool(global.tune_scheduler_active)))) return false;
 
     var record = diag_log_build_record(msg, file_name);
     var json_line = json_stringify(record);
@@ -3031,10 +3064,12 @@ function diag_log_append_line(_line, _file_name, _mirror_output = false, _output
 }
 
 /// @function perf_diag_emit(_line)
-/// @description Append performance diagnostics to a log file and optionally mirror them to the Output window.
+/// @description Emit performance diagnostics to independently gated file and Output destinations.
 /// @param _line Diagnostic line text
-/// @reads global.RT_BUDGET_DIAG_ENABLED, global.PERF_DIAG_LOG_PATH, global.PERF_DIAG_OUTPUT_WINDOW_ENABLED
-/// @writes file at PERF_DIAG_LOG_PATH or <primary_data_root>/debug/perf_benchmark.log
+/// @returns {undefined}
+/// @reads global.RT_BUDGET_DIAG_ENABLED, global.PERF_DIAG_FILE_LOG_ENABLED, global.PERF_DIAG_LOG_PATH, global.PERF_DIAG_OUTPUT_WINDOW_ENABLED
+/// @writes optional Output and file at PERF_DIAG_LOG_PATH or <primary_data_root>/debug/perf_benchmark.log
+/// @objects none
 /// @callers tune_rt_budget_diag_record_scheduler_late_ms, tune_rt_budget_diag_record_scheduler_group, tune_rt_budget_diag_record_controller_step_ms, tune_rt_budget_diag_record_midi_step_ms, tune_rt_budget_diag_record_draw_ms, tune_rt_budget_diag_record_draw_interval_ms, tune_rt_budget_diag_record_anchor_draw_ms, tune_rt_budget_diag_record_controller_step_interval_ms, tune_rt_budget_diag_record_scheduler_step_pump, MIDI_timing_diag_record_poll_delay
 function perf_diag_emit(_line) {
     var msg = string(_line);
@@ -3044,12 +3079,13 @@ function perf_diag_emit(_line) {
 
     var mirror_output = variable_global_exists("PERF_DIAG_OUTPUT_WINDOW_ENABLED")
         && bool(global.PERF_DIAG_OUTPUT_WINDOW_ENABLED);
+    if (mirror_output) show_debug_message(msg);
+    if (!diag_file_logging_enabled()) return;
 
     var log_path = variable_global_exists("PERF_DIAG_LOG_PATH")
         ? string(global.PERF_DIAG_LOG_PATH)
         : "";
     if (log_path != "") {
-        if (mirror_output) show_debug_message(msg);
         var perf_record = diag_log_build_record(msg, "perf_benchmark.log");
         var perf_json_line = json_stringify(perf_record);
         diag_log_rotate_if_needed(log_path);
@@ -3062,7 +3098,7 @@ function perf_diag_emit(_line) {
         return;
     }
 
-    diag_log_append_line(msg, "perf_benchmark.log", mirror_output);
+    diag_log_append_line(msg, "perf_benchmark.log", false);
 }
 
 /// @function tune_rt_budget_diag_should_record_runtime_sample()
@@ -4200,15 +4236,16 @@ function tune_scheduler_flush_deferred_all() {
 }
 
 /// @function tune_start(tune_events)
-/// @description Group playable events, configure the scheduler, and start the GML time source.
+/// @description Stop Workbench preview, group playable events and start the gameplay scheduler.
 /// @param _tune_events Array of playable event structs from scr_goto_playroom preprocessing
 /// @returns false if no event groups were produced; undefined on success
-/// @reads global.loop_runtime_current_iteration, global.enable_current_note_layer, global.PLAYBACK_SCHEDULER_* globals, global.PLAYBACK_AUDIO_BACKEND
-/// @writes global.tune_event_groups, global.tune_group_index, global.current_tune_name, global.tune_start_real, global.tune_timer, global.tune_scheduler_active, global.tune_scheduler_mode_step, global.tune_deferred_queue, global.tune_deferred_head, global.PLAYBACK_SCHEDULER_* (init if absent)
-/// @objects obj_tune (reads tune_data.filename)
+/// @reads global.tune_picker, global.loop_runtime_current_iteration, global.enable_current_note_layer, global.PLAYBACK_SCHEDULER_* globals, global.PLAYBACK_AUDIO_BACKEND
+/// @writes picker preview state, global.tune_event_groups, global.tune_group_index, global.current_tune_name, global.tune_start_real, global.tune_timer, global.tune_scheduler_active, global.tune_scheduler_mode_step, global.tune_deferred_queue, global.tune_deferred_head, global.PLAYBACK_SCHEDULER_* (init if absent)
+/// @objects obj_tune (reads tune_data.filename), obj_tune_picker (read+write)
 /// @callers start_play
 
 function tune_start(_tune_events) {
+    if (variable_global_exists("tune_picker")) scr_tune_workbench_preview_stop(global.tune_picker);
     if (!variable_global_exists("loop_runtime_current_iteration")) {
         global.loop_runtime_current_iteration = 0;
     }
@@ -4231,6 +4268,18 @@ function tune_start(_tune_events) {
     global.perf_run_last_elapsed_ms = 0;
     global.perf_run_last_groups_total = array_length(global.tune_event_groups);
     global.perf_run_last_events_total = array_length(_tune_events);
+    var _ornament_note_on_count = 0;
+    var _ornament_note_off_count = 0;
+    for (var _event_index = 0; _event_index < array_length(_tune_events); _event_index++) {
+        var _event = _tune_events[_event_index];
+        if (!bool(_event[$ "is_embellishment"] ?? false)) continue;
+        if (string(_event[$ "type"] ?? "") == "note_on") _ornament_note_on_count += 1;
+        else if (string(_event[$ "type"] ?? "") == "note_off") _ornament_note_off_count += 1;
+    }
+    global.perf_run_last_ornament_note_on_count = _ornament_note_on_count;
+    global.perf_run_last_ornament_note_off_count = _ornament_note_off_count;
+    global.perf_run_last_ornament_note_on_dispatched = 0;
+    global.perf_run_last_ornament_note_off_dispatched = 0;
     global.rt_budget_sched_spike_count = 0;
     
     // Cache tune filename for event logging (avoid repeated lookups)
@@ -4305,7 +4354,9 @@ function tune_start(_tune_events) {
         + " swing=" + string_format(cfg_swing, 0, 3)
         + " scheduler_mode=" + scheduler_mode_label
         + " audio_backend=" + audio_backend_label
-        + " groups_total=" + string(array_length(global.tune_event_groups)));
+        + " groups_total=" + string(array_length(global.tune_event_groups))
+        + " ornament_note_on=" + string(_ornament_note_on_count)
+        + " ornament_note_off=" + string(_ornament_note_off_count));
 
     var audio_sched_offset_ms = 0;
     if (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg)) {
@@ -4353,7 +4404,8 @@ function tune_start(_tune_events) {
 }
 
 /// @function script_tune_callback_batched()
-/// @description GML time-source callback: dispatch one event group (all events at the current timestamp) via MIDI and panel callbacks.
+/// @description Dispatch one gameplay event group through the shared MIDI note sender and gameplay panel/history callbacks.
+/// @returns {undefined}
 /// @reads global.tune_event_groups, global.tune_group_index, global.tune_start_real, global.loop_runtime_active, global.loop_runtime_current_iteration, global.timeline_state, global.enable_current_note_layer, global.midi_output_device, global.METRONOME_CONFIG, global.MIDI_chanter, global.EVENT_HISTORY_AUTO_EXPORT, global.EVENT_HISTORY_EXPORTED, global.PLAYBACK_SCHEDULER_CATCHUP, global.PLAYBACK_AUDIO_BACKEND, global.METRONOME_SAMPLE_SOUND_EMPHASIS, global.METRONOME_SAMPLE_SOUND_NORMAL, global.METRONOME_SAMPLE_PRIORITY
 /// @writes global.loop_runtime_current_iteration, global.tune_group_index, global.tune_scheduler_active, global.EVENT_HISTORY_EXPORTED, global.loop_runtime_active, global.timeline_state.last_dispatched_expected_ms, global.timeline_state.current_measure, global.timeline_state.loop_session
 /// @callers tune_scheduler_step_tick (step mode) or GML time_source callback (legacy mode)
@@ -4450,6 +4502,8 @@ function script_tune_callback_batched() {
     var latest_group_bar_measure = -1;
     var midi_send_accum_us = 0;
     var midi_send_count = 0;
+    var ornament_note_on_count = 0;
+    var ornament_note_off_count = 0;
     for (var i = 0; i < ordered_count; i++) {
         var ev = ordered_events[i];
         var ev_channel = struct_exists(ev, "channel") ? ev.channel : 0;
@@ -4457,15 +4511,18 @@ function script_tune_callback_batched() {
         
         // PLAY EVENT using Giavapps MIDI send_short
         if (ev.type == "note_on") {
+            if (bool(ev[$ "is_embellishment"] ?? false)) {
+                ornament_note_on_count += 1;
+                global.perf_run_last_ornament_note_on_dispatched = real(global.perf_run_last_ornament_note_on_dispatched ?? 0) + 1;
+            }
             var sent_note_on = false;
             if (is_metronome_midi && route_metronome_to_sample) {
                 sent_note_on = playback_emit_metronome_sample(ev.velocity);
             }
 
             if (!sent_note_on) {
-                var status_byte = 144 + ev.channel;
                 var _send_t0_us = get_timer();
-                midi_output_message_send_short(global.midi_output_device, status_byte, ev.note, ev.velocity);
+                MIDI_send_tune_note(global.midi_output_device, ev);
                 midi_send_accum_us += (get_timer() - _send_t0_us);
                 midi_send_count += 1;
             }
@@ -4487,11 +4544,14 @@ function script_tune_callback_batched() {
             }
         } 
         else if (ev.type == "note_off") {
+            if (bool(ev[$ "is_embellishment"] ?? false)) {
+                ornament_note_off_count += 1;
+                global.perf_run_last_ornament_note_off_dispatched = real(global.perf_run_last_ornament_note_off_dispatched ?? 0) + 1;
+            }
             var suppress_note_off = is_metronome_midi && route_metronome_to_sample;
             if (!suppress_note_off) {
-                var status_byte = 128 + ev.channel;
                 var _send_t0_us = get_timer();
-                midi_output_message_send_short(global.midi_output_device, status_byte, ev.note, 0);
+                MIDI_send_tune_note(global.midi_output_device, ev);
                 midi_send_accum_us += (get_timer() - _send_t0_us);
                 midi_send_count += 1;
             }
@@ -4540,6 +4600,13 @@ function script_tune_callback_batched() {
             event_runtime_capture_planned(struct_exists(ev, "event_id") ? ev.event_id : 0, real_elapsed,
                 struct_exists(ev, "loop_iteration") ? real(ev.loop_iteration) : undefined);
         }
+    }
+
+    if ((ornament_note_on_count > 0 || ornament_note_off_count > 0)
+        && (!variable_global_exists("PLAYBACK_DEBUG_GROUP_TIMING") || global.PLAYBACK_DEBUG_GROUP_TIMING)) {
+        show_debug_message("[PLAYBACK-ORNAMENT] group=" + string(global.tune_group_index)
+            + " note_on=" + string(ornament_note_on_count)
+            + " note_off=" + string(ornament_note_off_count));
     }
 
     if (variable_global_exists("timeline_state")

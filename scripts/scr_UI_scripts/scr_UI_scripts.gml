@@ -2,6 +2,29 @@
 // Purpose: Helpers for mapping layer names/indices, refreshing UI assets, and updating fields from global arrays.
 // Key functions: GetLayerNameFromIndex, GetLayerIndexFromName, scr_update_fields, scr_ui_refresh
 
+/// @function ui_select_file(_filter)
+/// @description Open the native file dialog and report selection status.
+/// @param {string} _filter Native file type filter.
+/// @returns {struct} Selection status and path.
+/// @reads os_type
+/// @writes debug output
+/// @objects none
+/// @callers Tune Workbench import
+function ui_select_file(_filter) {
+	if (os_type != os_windows && os_type != os_macosx) {
+		return { status: "unsupported", path: "" };
+	}
+	var _path;
+	try {
+		_path = string(get_open_filename(string(_filter), ""));
+	} catch (_error) {
+		show_debug_message("[UI] File selection failed: " + string(_error));
+		return { status: "error", path: "", message: "File selection failed; see debug output." };
+	}
+	if (_path == "") return { status: "cancelled", path: "" };
+	return { status: "selected", path: _path };
+}
+
 /// @desc UI Layer Utilities
 //test//
 /// @function GetLayerNameFromIndex(_index)
@@ -27,55 +50,394 @@
 	    return -1;
 	}
 
+	/// @function ui_window_register(_id, _layer_name, _group, _exclusive, _modal, _room_modes)
+	/// @description Register one layer-backed window descriptor and seed its current visibility state.
+	/// @param {string} _id Stable window identifier.
+	/// @param {string} _layer_name Room layer name.
+	/// @param {string} _group Exclusive/coexistence group name.
+	/// @param {bool} _exclusive Close other open windows in the same group when shown.
+	/// @param {bool} _modal Whether this window blocks input to other layers.
+	/// @param {struct} _room_modes Struct mapping room mode IDs to desired visibility.
+	/// @returns {bool} True when the descriptor was registered.
+	/// @reads RoomUI layer visibility
+	/// @writes global.ui_window_registry, global.ui_window_states, global.ui_window_modal_stack
+	/// @objects RoomUI layers
+	/// @callers ui_window_state_init
+	function ui_window_register(_id, _layer_name, _group, _exclusive, _modal, _room_modes) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) {
+			global.ui_window_registry = {};
+		}
+		if (!variable_global_exists("ui_window_states") || !is_struct(global.ui_window_states)) {
+			global.ui_window_states = {};
+		}
+		if (!variable_global_exists("ui_window_modal_stack") || !is_array(global.ui_window_modal_stack)) {
+			global.ui_window_modal_stack = [];
+		}
+
+		var _key = string(_id);
+		var _layer = string(_layer_name);
+		if (_key == "" || _layer == "") return false;
+
+		variable_struct_set(global.ui_window_registry, _key, {
+			id: _key,
+			layer_name: _layer,
+			group: string(_group),
+			exclusive: bool(_exclusive),
+			modal: bool(_modal),
+			room_modes: is_struct(_room_modes) ? _room_modes : {}
+		});
+
+		var _layer_id = layer_get_id(_layer);
+		var _is_open = (_layer_id != -1) && layer_get_visible(_layer_id);
+		variable_struct_set(global.ui_window_states, _key, { is_open: _is_open, focus_name: "" });
+		return true;
+	}
+
+	/// @function ui_window_state_init()
+	/// @description Initialize descriptors for the project's existing UI layers.
+	/// @returns {bool} True when the registry is ready.
+	/// @reads RoomUI layer names and visibility
+	/// @writes global.ui_window_registry, global.ui_window_states, global.ui_window_modal_stack
+	/// @objects obj_ui_controller
+	/// @callers obj_ui_controller Create
+	function ui_window_state_init() {
+		if (variable_global_exists("ui_window_registry") && is_struct(global.ui_window_registry)) return true;
+
+		global.ui_window_registry = {};
+		global.ui_window_states = {};
+		global.ui_window_modal_stack = [];
+
+		var _definitions = [
+			{ id: "main_menu_layer", group: "menu_root", exclusive: false, modal: false, modes: { main: true, play: false } },
+			{ id: "settings_window_layer", group: "menu_dialog", exclusive: true, modal: false, modes: { main: false, play: false } },
+			{ id: "tune_window_layer", group: "menu_dialog", exclusive: true, modal: true, modes: { main: false, play: false } },
+			{ id: "gameplay_layer", group: "play_root", exclusive: false, modal: false, modes: { main: false, play: true } },
+			{ id: "current_note_layer", group: "play_overlay", exclusive: false, modal: false, modes: { main: false, play: false } },
+			{ id: "judge_settings_layer", group: "menu_dialog", exclusive: true, modal: false, modes: { main: false, play: false } },
+			{ id: "player_window_layer", group: "menu_dialog", exclusive: true, modal: false, modes: { main: false, play: false } },
+			{ id: "loop_score_overview_layer", group: "play_overlay", exclusive: false, modal: false, modes: { main: false, play: false } },
+			{ id: "calibration_window_layer", group: "menu_dialog", exclusive: true, modal: false, modes: { main: false, play: false } }
+		];
+
+		for (var _i = 0; _i < array_length(_definitions); _i++) {
+			var _def = _definitions[_i];
+			ui_window_register(_def.id, _def.id, _def.group, _def.exclusive, _def.modal, _def.modes);
+		}
+		return true;
+	}
+
+	/// @function ui_window_apply_layer_state(_id, _open, _force_refresh)
+	/// @description Apply registered layer visibility/activation, stopping Workbench audio before closing it or opening MIDI settings/calibration.
+	/// @param {string} _id Registered window identifier.
+	/// @param {bool} _open Desired open state.
+	/// @param {bool} _force_refresh Force a visibility cycle for an already-open layer.
+	/// @returns {bool} True when the layer exists and the desired state was applied.
+	/// @reads global.tune_picker, global.ui_window_registry, global.ui_window_states, global.ui_window_modal_stack
+	/// @writes picker preview state, RoomUI layer visibility/activation, global.ui_window_states, global.ui_window_modal_stack
+	/// @objects RoomUI layers, obj_tune_picker (read+write)
+	/// @callers ui_window_set_open, ui_window_hide_all_except, ui_window_hide_group, ui_window_apply_room_mode
+	function ui_window_apply_layer_state(_id, _open, _force_refresh = false) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _key = string(_id);
+		if (!variable_struct_exists(global.ui_window_registry, _key)) return false;
+		var _def = variable_struct_get(global.ui_window_registry, _key);
+		var _layer_id = layer_get_id(string(_def.layer_name));
+		if (_layer_id == -1) return false;
+
+		var _was_open = layer_get_visible(_layer_id);
+		if ((!_open && _key == "tune_window_layer")
+			|| (_open && (_key == "calibration_window_layer" || _key == "settings_window_layer"))) {
+			if (variable_global_exists("tune_picker")) scr_tune_workbench_preview_stop(global.tune_picker);
+		}
+		if (_open) {
+			if (_force_refresh && _was_open) layer_set_visible(_layer_id, false);
+			layer_set_visible(_layer_id, true);
+			instance_activate_layer(_layer_id);
+		} else {
+			layer_set_visible(_layer_id, false);
+			instance_deactivate_layer(_layer_id);
+		}
+
+		if (!is_struct(global.ui_window_states)) global.ui_window_states = {};
+		var _state = variable_struct_exists(global.ui_window_states, _key)
+			? variable_struct_get(global.ui_window_states, _key)
+			: { is_open: false, focus_name: "" };
+		_state.is_open = bool(_open);
+		variable_struct_set(global.ui_window_states, _key, _state);
+
+		if (bool(_def.modal)) {
+			var _stack = global.ui_window_modal_stack;
+			for (var _i = array_length(_stack) - 1; _i >= 0; _i--) {
+				if (string(_stack[_i]) == _key) array_delete(_stack, _i, 1);
+			}
+			if (_open) array_push(_stack, _key);
+			global.ui_window_modal_stack = _stack;
+		}
+
+		if (_key == "calibration_window_layer" && _was_open != bool(_open)) {
+			if (_open) {
+				var _apply_idx = asset_get_index("timing_calibration_apply_profile_for_current_device");
+				var _begin_idx = asset_get_index("timing_calibration_begin_session");
+				if (script_exists(_apply_idx)) script_execute(_apply_idx);
+				if (script_exists(_begin_idx)) script_execute(_begin_idx);
+			} else {
+				var _commit_idx = asset_get_index("timing_calibration_get_session_commit_on_close");
+				var _close_idx = asset_get_index("timing_calibration_close_session");
+				if (script_exists(_commit_idx) && script_exists(_close_idx)) {
+					script_execute(_close_idx, script_execute(_commit_idx));
+				}
+			}
+			var _refresh_idx = asset_get_index("scr_button_calibration_refresh_ui");
+			if (script_exists(_refresh_idx)) script_execute(_refresh_idx);
+		}
+		return true;
+	}
+
+	/// @function ui_window_is_open(_id)
+	/// @description Query actual layer visibility for a registered window.
+	/// @param {string} _id Registered window identifier.
+	/// @returns {bool} True when its layer exists and is visible.
+	/// @reads global.ui_window_registry, RoomUI layer visibility
+	/// @writes none
+	/// @objects RoomUI layers
+	/// @callers ui_window_toggle, ui_window_top_modal_layer
+	function ui_window_is_open(_id) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _key = string(_id);
+		if (!variable_struct_exists(global.ui_window_registry, _key)) return false;
+		var _def = variable_struct_get(global.ui_window_registry, _key);
+		var _layer_id = layer_get_id(string(_def.layer_name));
+		return (_layer_id != -1) && layer_get_visible(_layer_id);
+	}
+
+	/// @function ui_window_set_open(_id, _open, _force_refresh)
+	/// @description Idempotently show or hide a registered window and apply its exclusive group.
+	/// @param {string} _id Registered window identifier.
+	/// @param {bool} _open Desired visibility.
+	/// @param {bool} _force_refresh Force refresh for the target layer.
+	/// @returns {bool} True when the request was applied to a layer in the current room.
+	/// @reads global.ui_window_registry, RoomUI layer availability
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers ui_window_toggle, ui_window_set_layer_open, ui_window_close_top_modal
+	function ui_window_set_open(_id, _open, _force_refresh = false) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _key = string(_id);
+		if (!variable_struct_exists(global.ui_window_registry, _key)) return false;
+		var _def = variable_struct_get(global.ui_window_registry, _key);
+		if (layer_get_id(string(_def.layer_name)) == -1) return false;
+		if (bool(_open) && bool(_def.exclusive)) {
+			var _ids = variable_struct_get_names(global.ui_window_registry);
+			for (var _i = 0; _i < array_length(_ids); _i++) {
+				var _other_id = string(_ids[_i]);
+				if (_other_id == _key) continue;
+				var _other = variable_struct_get(global.ui_window_registry, _other_id);
+				if (string(_other.group) == string(_def.group)) {
+					ui_window_apply_layer_state(_other_id, false, false);
+				}
+			}
+		}
+		return ui_window_apply_layer_state(_key, bool(_open), bool(_force_refresh));
+	}
+
+	/// @function ui_window_toggle(_id)
+	/// @description Toggle one registered window.
+	/// @param {string} _id Registered window identifier.
+	/// @returns {bool} True when the request was applied.
+	/// @reads global.ui_window_registry, RoomUI layer visibility
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers scr_toggle_loop_score_overview
+	function ui_window_toggle(_id) {
+		return ui_window_set_open(_id, !ui_window_is_open(_id));
+	}
+
+	/// @function ui_window_id_for_layer(_layer_name)
+	/// @description Resolve a registered window ID from its room layer name.
+	/// @param {string} _layer_name Room layer name.
+	/// @returns {string} Window ID, or "" when the layer is not registered.
+	/// @reads global.ui_window_registry
+	/// @writes none
+	/// @objects none
+	/// @callers ui_window_set_layer_open
+	function ui_window_id_for_layer(_layer_name) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return "";
+		var _ids = variable_struct_get_names(global.ui_window_registry);
+		for (var _i = 0; _i < array_length(_ids); _i++) {
+			var _id = string(_ids[_i]);
+			var _def = variable_struct_get(global.ui_window_registry, _id);
+			if (string(_def.layer_name) == string(_layer_name)) return _id;
+		}
+		return "";
+	}
+
+	/// @function ui_window_set_layer_open(_layer_name, _open)
+	/// @description Set a registered layer's visibility through the window coordinator.
+	/// @param {string} _layer_name Room layer name.
+	/// @param {bool} _open Desired visibility.
+	/// @returns {bool} True when a registered layer was updated.
+	/// @reads global.ui_window_registry
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers scr_hide_window, scr_open_window, tune/settings popup handlers
+	function ui_window_set_layer_open(_layer_name, _open) {
+		var _id = ui_window_id_for_layer(_layer_name);
+		if (_id == "") return false;
+		return ui_window_set_open(_id, _open);
+	}
+
+	/// @function ui_window_hide_all_except(_id, _preserve_menu_root)
+	/// @description Hide registered UI layers except a target window and optionally the main-menu root.
+	/// @param {string} _id Window ID to keep open.
+	/// @param {bool} _preserve_menu_root Keep main_menu_layer visible.
+	/// @returns {bool} True when the registry was available.
+	/// @reads global.ui_window_registry
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers scr_open_window
+	function ui_window_hide_all_except(_id, _preserve_menu_root = true) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _keep = string(_id);
+		var _ids = variable_struct_get_names(global.ui_window_registry);
+		for (var _i = 0; _i < array_length(_ids); _i++) {
+			var _other_id = string(_ids[_i]);
+			if (_other_id == _keep) continue;
+			if (_preserve_menu_root && _other_id == "main_menu_layer") continue;
+			ui_window_apply_layer_state(_other_id, false, false);
+		}
+		return true;
+	}
+
+	/// @function ui_window_hide_group(_group)
+	/// @description Hide every registered window in a named group.
+	/// @param {string} _group Exclusive/coexistence group name.
+	/// @returns {bool} True when the registry was available.
+	/// @reads global.ui_window_registry
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers navigation and close-group handlers
+	function ui_window_hide_group(_group) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _ids = variable_struct_get_names(global.ui_window_registry);
+		for (var _i = 0; _i < array_length(_ids); _i++) {
+			var _id = string(_ids[_i]);
+			var _def = variable_struct_get(global.ui_window_registry, _id);
+			if (string(_def.group) == string(_group)) ui_window_apply_layer_state(_id, false, false);
+		}
+		return true;
+	}
+
+	/// @function ui_window_apply_room_mode(_mode)
+	/// @description Apply the registered layer visibility map for main-menu or gameplay room mode.
+	/// @param {string} _mode "main" or "play".
+	/// @returns {bool} True when a recognized mode was applied.
+	/// @reads global.ui_window_registry, global.ui_window_states
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers obj_game_controller Step
+	function ui_window_apply_room_mode(_mode) {
+		if (!variable_global_exists("ui_window_registry") || !is_struct(global.ui_window_registry)) return false;
+		var _mode_key = string(_mode);
+		if (_mode_key != "main" && _mode_key != "play") return false;
+
+		var _ids = variable_struct_get_names(global.ui_window_registry);
+		for (var _i = 0; _i < array_length(_ids); _i++) {
+			var _id = string(_ids[_i]);
+			var _def = variable_struct_get(global.ui_window_registry, _id);
+			var _modes = variable_struct_get(_def, "room_modes");
+			var _visible = is_struct(_modes)
+				&& variable_struct_exists(_modes, _mode_key)
+				&& bool(variable_struct_get(_modes, _mode_key));
+			var _force = (_mode_key == "play" && _id == "gameplay_layer");
+			ui_window_apply_layer_state(_id, _visible, _force);
+		}
+
+		return true;
+	}
+
+	/// @function ui_window_top_modal_layer()
+	/// @description Return the layer index of the top visible modal, or -1 when none is open.
+	/// @returns {real} Layer index or -1.
+	/// @reads global.ui_window_modal_stack, global.ui_window_registry, RoomUI layer visibility
+	/// @writes none
+	/// @objects RoomUI layers
+	/// @callers ui_window_input_allowed
+	function ui_window_top_modal_layer() {
+		if (!variable_global_exists("ui_window_modal_stack") || !is_array(global.ui_window_modal_stack)) return -1;
+		for (var _i = array_length(global.ui_window_modal_stack) - 1; _i >= 0; _i--) {
+			var _id = string(global.ui_window_modal_stack[_i]);
+			if (!ui_window_is_open(_id)) continue;
+			var _def = variable_struct_get(global.ui_window_registry, _id);
+			return GetLayerIndexFromName(string(_def.layer_name));
+		}
+		return -1;
+	}
+
+	/// @function ui_window_close_top_modal()
+	/// @description Close the highest currently visible registered modal window.
+	/// @returns {bool} True when a modal window was closed.
+	/// @reads global.ui_window_modal_stack, global.ui_window_registry
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, RoomUI layer visibility/activation
+	/// @objects RoomUI layers
+	/// @callers Escape/modal close handlers (workbench shell)
+	function ui_window_close_top_modal() {
+		if (!variable_global_exists("ui_window_modal_stack") || !is_array(global.ui_window_modal_stack)) return false;
+		for (var _i = array_length(global.ui_window_modal_stack) - 1; _i >= 0; _i--) {
+			var _id = string(global.ui_window_modal_stack[_i]);
+			if (!ui_window_is_open(_id)) continue;
+			return ui_window_set_open(_id, false);
+		}
+		global.ui_window_modal_stack = [];
+		return false;
+	}
+
+	/// @function ui_window_input_allowed(_inst)
+	/// @description Whether an instance may receive UI actions while a modal window is open.
+	/// @param {Id.Instance} _inst UI instance to check.
+	/// @returns {bool} True when no modal is open or the instance belongs to the top modal layer.
+	/// @reads global.ui_window_modal_stack, global.ui_window_registry, instance UI layer
+	/// @writes none
+	/// @objects UI instances
+	/// @callers scr_handle_button_click, obj_tune_picker Step, obj_field_base Mouse/Step
+	function ui_window_input_allowed(_inst) {
+		var _modal_layer = ui_window_top_modal_layer();
+		if (_modal_layer < 0) return true;
+		if (_inst == noone || !instance_exists(_inst) || !variable_instance_exists(_inst, "ui_layer_num")) return false;
+		return real(variable_instance_get(_inst, "ui_layer_num")) == _modal_layer;
+	}
+
 	
 	/// @function scr_hide_window(_target, _inst)
 	/// @description Safely hide a UI layer by name, index, or fallback to inst.ui_layer_num. Returns true if hidden.
 	/// @param _target Layer name string, layer index number, or undefined
 	/// @param _inst Optional context instance with ui_layer_num fallback
 	/// @returns true if a layer was successfully hidden
+	/// @reads global.ui_window_registry, target/instance layer
+	/// @writes global.ui_window_states, global.ui_window_modal_stack, layer visibility/activation
+	/// @objects RoomUI layers, optional context instance
+	/// @callers scr_settings_OK, scr_tune_OK, scr_button_apply_post_tune_load_ui
 	function scr_hide_window(_target, _inst) {
-	    var hid = false;
-	
-	    // Direct string target (likely a layer name)
+	    var _layer_name = "";
 	    if (!is_undefined(_target) && is_string(_target)) {
-	        var lid = layer_get_id(_target);
-	        if (lid != -1) {
-	            layer_set_visible(lid, false);
-	            return true;
+	        _layer_name = string(_target);
+	        if (layer_get_id(_layer_name) == -1) {
+	            var _mapped_idx = GetLayerIndexFromName(_layer_name);
+	            if (_mapped_idx >= 0) _layer_name = GetLayerNameFromIndex(_mapped_idx);
 	        }
-	        // Try mapping via our layer name array
-	        var idx = GetLayerIndexFromName(_target);
-	        if (idx >= 0) {
-	            var lname = GetLayerNameFromIndex(idx);
-	            var lid2 = layer_get_id(lname);
-	            if (lid2 != -1) {
-	                layer_set_visible(lid2, false);
-	                return true;
-	            }
-	        }
+	    } else if (!is_undefined(_target) && is_real(_target)) {
+	        _layer_name = GetLayerNameFromIndex(floor(real(_target)));
+	    } else if (!is_undefined(_inst) && variable_instance_exists(_inst, "ui_layer_num")) {
+	        _layer_name = GetLayerNameFromIndex(real(variable_instance_get(_inst, "ui_layer_num")));
 	    }
-	
-	    // Numeric target (layer index)
-	    if (!is_undefined(_target) && (is_real(_target) || is_integer(_target))) {
-	        var lname2 = GetLayerNameFromIndex(_target);
-	        var lid3 = layer_get_id(lname2);
-	        if (lid3 != -1) {
-	            layer_set_visible(lid3, false);
-	            return true;
-	        }
-	    }
-	
-	    // Fallback to the instance's ui_layer_num if provided
-	    if (!is_undefined(_inst) && variable_instance_exists(_inst, "ui_layer_num")) {
-	        var lname3 = GetLayerNameFromIndex(_inst.ui_layer_num);
-	        var lid4 = layer_get_id(lname3);
-	        if (lid4 != -1) {
-	            layer_set_visible(lid4, false);
-	            return true;
-	        }
-	    }
-	
-	    return false;
+
+	    if (_layer_name == "" || _layer_name == "unknown layer") return false;
+	    if (ui_window_set_layer_open(_layer_name, false)) return true;
+
+	    var _layer_id = layer_get_id(_layer_name);
+	    if (_layer_id == -1) return false;
+	    layer_set_visible(_layer_id, false);
+	    instance_deactivate_layer(_layer_id);
+	    return true;
 	}
 	
 	/// @function scr_update_fields(_ui_layer_num)

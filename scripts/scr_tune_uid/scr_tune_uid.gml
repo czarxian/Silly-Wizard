@@ -92,6 +92,43 @@ function tune_uid_run_ref(_segment_index, _iteration, _uid) {
 		+ string(_uid);
 }
 
+/// @function tune_uid_run_ref_empty(_segment_index, _iteration)
+/// @description Build the explicit "no grid reference" run ref used during set spacer phases
+///              (count-in, gap, boundary lead-in) and non-grid accompaniment (metronome clicks).
+///              See contract §2.2 and invariant 9: spacers must never map to measure 0.
+/// @param {real} _segment_index  Owning segment index, or -1 between segments
+/// @param {real} _iteration      Loop iteration; 0 when not looping
+/// @returns {string}  run_ref with an empty uid portion
+function tune_uid_run_ref_empty(_segment_index, _iteration) {
+	return tune_uid_run_ref(_segment_index, _iteration, "");
+}
+
+/// @function tune_uid_run_ref_is_empty(_run_ref)
+/// @description Whether a run ref carries no grid reference (spacer/non-grid accompaniment).
+/// @param {string} _run_ref  Run-space reference
+/// @returns {bool}
+function tune_uid_run_ref_is_empty(_run_ref) {
+	return tune_uid_strip_run_ref(_run_ref) == "";
+}
+
+/// @function tune_uid_run_ref_with_iteration(_run_ref, _iteration)
+/// @description Replace the iteration field of an existing run ref. Run refs are stamped with
+///              iteration 0 at build time, before the scheduler knows which loop pass is playing;
+///              capture-time consumers (scoring, replay, post-play review) call this to fold in
+///              the actual loop iteration without re-deriving segment index or uid.
+/// @param {string} _run_ref    Run-space reference stamped at build time
+/// @param {real}   _iteration  Actual loop iteration to substitute
+/// @returns {string}  run_ref with the iteration field replaced
+function tune_uid_run_ref_with_iteration(_run_ref, _iteration) {
+	var _parts = string_split(string(_run_ref), TUNE_UID_RUN_SEP);
+	if (array_length(_parts) < 3) return string(_run_ref);
+	var _out = _parts[0] + TUNE_UID_RUN_SEP + string(floor(real(_iteration))) + TUNE_UID_RUN_SEP + _parts[2];
+	for (var _i = 3; _i < array_length(_parts); _i++) {
+		_out += TUNE_UID_RUN_SEP + _parts[_i];
+	}
+	return _out;
+}
+
 /// @function tune_uid_strip_run_ref(_run_ref)
 /// @description Recover the compile-time grid reference from a run-space reference.
 /// @param {string} _run_ref  Run-space reference, or a plain uid

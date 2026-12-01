@@ -1,3 +1,4 @@
+// PHASE 6 PENDING REMOVAL: shadow-diff tooling remains only for final runtime validation.
 // Phase 2 shadow diff: compare the GML ABC parser against the exported Excel tune.json.
 // Validation tooling only — nothing here runs during playback, and it is deleted at cutover.
 //
@@ -213,12 +214,12 @@ function tune_shadow_diff_log_report(_report) {
 /// @description Diff every tune folder under the tunes root and log a summary.
 ///              Manual validation entry point; not wired to playback.
 /// @returns {struct}  {total, matched, differed, skipped, reports}
-/// @reads   tune folders under scr_data_paths_get_category_root("tunes")
+/// @reads   tune folders under scr_path("tunes")
 /// @writes  none (debug output only)
 /// @objects none
 /// @callers manual invocation during Phase 2
 function tune_shadow_diff_all() {
-	var _root = scr_data_paths_get_category_root("tunes");
+	var _root = scr_path("tunes");
 	var _summary = { total: 0, matched: 0, differed: 0, skipped: 0, reports: [] };
 
 	var _name = file_find_first(_root + "*", fa_directory);

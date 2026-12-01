@@ -383,9 +383,10 @@ This section maps each phase to the specific scripts and functions already in th
   - `scripts/scr_tune_scripts/scr_tune_scripts.gml`
   - `tune_start()`
   - `script_tune_callback_batched()`
-- Preprocess/load entry points:
+  - Legacy preprocess/load references retained for migration comparison only:
   - `scripts/scr_preprocess_tune/scr_preprocess_tune.gml` (`scr_preprocess_tune`)
   - `scripts/scr_tune_load/scr_tune_load.gml` (`scr_tune_load_json`)
+  - Active path: manifest-backed loading via `scr_tune_load_manifest_struct`, compilation via `tune_compile`, and playback projection via `run_build`.
 
 ### Runtime contracts (current)
 

@@ -55,7 +55,7 @@ function gv_note_key(_ch, _note) {
 }
 
 /// @function gv_build_loop_runtime_cache(_events)
-/// @description Precompute single-tune loop runtime timing metadata once so draw/measure lookup can avoid per-frame event scans.
+/// @description Precompute single-tune loop timing while preserving canonical score-row identity and anchoring the first selected row to iteration 1.
 /// @param {array} _events Planned playback events (typically global.playback_events_active)
 /// @returns {struct} Cache {valid, iter1_start_ms, iter2_start_ms, phase_start_ms, phase_iteration, loop_cycle_ms, measure_starts, fallback_measure_ms}
 /// @reads global.METRONOME_CONFIG
@@ -74,7 +74,9 @@ function gv_build_loop_runtime_cache(_events) {
 
     var _skip_met = variable_global_exists("METRONOME_CONFIG") && is_struct(global.METRONOME_CONFIG);
     var _met_ch = _skip_met ? floor(real(global.METRONOME_CONFIG.channel ?? 9)) : -999;
-    var _has_pickup_map = variable_global_exists("score_has_pickup") && bool(global.score_has_pickup);
+    var _has_pickup_map = variable_global_exists("score_structure_bars")
+        && array_length(global.score_structure_bars) > 0
+        && string(global.score_structure_bars[0][$ "role"] ?? "") == "pickup";
 
     var _iter_start_boundary = {};
     var _iter_start_any = {};
@@ -192,6 +194,76 @@ function gv_build_loop_runtime_cache(_events) {
         }
     }
 
+    // Structural identity is cached once at bind/loop start. Timeline segments remain
+    // timing inputs only; they never construct the measure table used by this cache.
+    var _canonical_starts = (variable_global_exists("timeline_state")
+        && is_struct(global.timeline_state)
+        && is_array(global.timeline_state[$ "structural_measure_starts"]))
+        ? global.timeline_state[$ "structural_measure_starts"] : [];
+    if (is_array(_canonical_starts) && array_length(_canonical_starts) > 0) {
+        var _canonical_base_t = real(_canonical_starts[0][$ "t"] ?? 0);
+        if (is_array(_ls_segments) && array_length(_ls_segments) > 0) {
+            var _first_selected_segment = undefined;
+            var _first_selected_time = 1000000000000;
+            for (var _selected_index = 0; _selected_index < array_length(_ls_segments); _selected_index++) {
+                var _selected_segment = _ls_segments[_selected_index];
+                if (!is_struct(_selected_segment)) continue;
+                var _selected_time = real(_selected_segment[$ "start_ms"] ?? -1);
+                if (_selected_time < 0 || _selected_time >= _first_selected_time) continue;
+                _first_selected_time = _selected_time;
+                _first_selected_segment = _selected_segment;
+            }
+            if (is_struct(_first_selected_segment)) {
+                var _selected_part = max(1, floor(real(_first_selected_segment[$ "part"] ?? 1)));
+                var _selected_measure = floor(real(_first_selected_segment[$ "owner_measure"]
+                    ?? (_first_selected_segment[$ "measure"] ?? -1)));
+                for (var _anchor_index = 0; _anchor_index < array_length(_canonical_starts); _anchor_index++) {
+                    var _anchor_row = _canonical_starts[_anchor_index];
+                    if (!is_struct(_anchor_row)) continue;
+                    if (max(1, floor(real(_anchor_row[$ "p"] ?? 1))) != _selected_part) continue;
+                    if (floor(real(_anchor_row[$ "m"] ?? -1)) != _selected_measure) continue;
+                    _canonical_base_t = real(_anchor_row[$ "t"] ?? _canonical_base_t);
+                    break;
+                }
+            }
+        }
+        var _canonical_iter_start = (_measure_iter_ref == 1) ? _iter1_start : _phase_start;
+        if (_canonical_iter_start < 0) _canonical_iter_start = _canonical_base_t;
+        var _canonical_offset = _canonical_iter_start - _canonical_base_t;
+        var _canonical_tail_span = gv_structural_window_tail_span_ms(_canonical_starts, _events);
+        for (var _canonical_index = 0; _canonical_index < array_length(_canonical_starts); _canonical_index++) {
+            var _canonical_row = _canonical_starts[_canonical_index];
+            if (!is_struct(_canonical_row)) continue;
+            var _canonical_t = real(_canonical_row[$ "t"] ?? 0) + _canonical_offset;
+            var _canonical_next_t = (_canonical_index + 1 < array_length(_canonical_starts))
+                ? real(_canonical_starts[_canonical_index + 1][$ "t"] ?? real(_canonical_row[$ "t"] ?? 0)) + _canonical_offset
+                : _canonical_t + _canonical_tail_span;
+            array_push(_cache.measure_starts, {
+                m: floor(real(_canonical_row[$ "m"] ?? -1)),
+                p: max(1, floor(real(_canonical_row[$ "p"] ?? 1))),
+                b: 1,
+                t: _canonical_t,
+                seq: floor(real(_canonical_row[$ "seq"] ?? _canonical_index)),
+                seg_idx: -1,
+                seg_title: "",
+                seg_start_ms: _canonical_t,
+                seg_end_ms: max(_canonical_t + 0.001, _canonical_next_t)
+            });
+        }
+        if (array_length(_cache.measure_starts) > 0) {
+            _cache.iter1_start_ms = (_iter1_start >= 0) ? _iter1_start : _canonical_base_t;
+            _cache.iter2_start_ms = _iter2_start;
+            _cache.phase_start_ms = (_phase_start >= 0) ? _phase_start : _cache.iter1_start_ms;
+            _cache.phase_iteration = _phase_iteration;
+            _cache.loop_cycle_ms = _loop_cycle_ms;
+            _cache.fallback_measure_ms = array_length(_cache.measure_starts) > 1
+                ? max(1, real(_cache.measure_starts[1][$ "t"]) - real(_cache.measure_starts[0][$ "t"]))
+                : max(1, real(global.timeline_state[$ "measure_ms"] ?? 1000));
+            _cache.valid = (_cache.phase_start_ms >= 0) && (_cache.loop_cycle_ms > 1);
+            return _cache;
+        }
+    }
+
     if (is_array(_ls_segments) && array_length(_ls_segments) > 0) {
         if (array_length(_ls_segments) > 1) {
             array_sort(_ls_segments, function(a, b) {
@@ -272,7 +344,8 @@ function gv_build_loop_runtime_cache(_events) {
         if (!_is_start) continue;
 
         var _m = floor(real(_ev[$ "owner_measure"] ?? (_ev[$ "measure"] ?? 0)));
-        if (_m < 1) continue;
+        // Keep compiled pickup/internal-pickup starts available to loop projection and score selection.
+        if (_m < 0) continue;
         var _p = floor(real(_ev[$ "owner_part"] ?? (_ev[$ "part"] ?? 1)));
         if (_p < 1) _p = 1;
         var _seq = (_m == 0) ? 0 : (_m - (_has_pickup_map ? 0 : 1));
@@ -882,7 +955,6 @@ function gv_tune_structure_model_build_panel_entries(_fallback_entries) {
     for (var _fi = 0; _fi < _fallback_n; _fi++) {
         _result.source_idx_map[_fi] = _fi;
     }
-
     var _cfg = gv_ensure_timeline_cfg_defaults();
     var _use_model = variable_struct_exists(_cfg, "use_canonical_tune_structure_model")
         && bool(variable_struct_get(_cfg, "use_canonical_tune_structure_model"));
@@ -1159,7 +1231,7 @@ function gv_measure_nav_ensure_state_defaults() {
 /// @param {bool} _restore_media  True to also restore score draw arrays.
 /// @returns {bool}  True when a cache entry was found and applied.
 /// @reads  global.score_segments_sprites
-/// @writes global.score_snippet_durations, global.score_units_per_measure, global.score_lane_sprites, global.score_playback_map, global.score_lane_meta
+/// @writes global.score_structure_bars, global.score_units_per_measure, global.score_lane_sprites, global.score_lane_meta
 /// @callers gv_rebuild_measure_nav_for_segment, gv_update_live_playhead, gv_sync_now_line_display, gv_review_handle_measure_nav_action
 function gv_restore_score_segment_cache(_seg_idx, _restore_media) {
     var _seg_cache = variable_global_exists("score_segments_sprites") ? global.score_segments_sprites : [];
@@ -1168,19 +1240,13 @@ function gv_restore_score_segment_cache(_seg_idx, _restore_media) {
     var _cache_entry = _seg_cache[_seg_idx];
     if (!is_struct(_cache_entry)) return false;
 
-    if (variable_global_exists("score_snippet_durations")) {
-        global.score_snippet_durations = _cache_entry[$ "durations"] ?? [];
-    }
     if (variable_global_exists("score_units_per_measure")) {
         global.score_units_per_measure = real(_cache_entry[$ "units_per_measure"] ?? 0);
     }
-    if (variable_global_exists("score_has_pickup")) {
-        global.score_has_pickup = bool(_cache_entry[$ "has_pickup"] ?? false);
-    }
+    global.score_structure_bars = _cache_entry[$ "bars"] ?? [];
 
     if (_restore_media) {
         global.score_lane_sprites = _cache_entry[$ "sprites"] ?? [];
-        global.score_playback_map = _cache_entry[$ "pbmap"] ?? [];
         if (variable_global_exists("score_lane_meta")) {
             global.score_lane_meta = _cache_entry[$ "meta"] ?? [];
         }
@@ -1200,13 +1266,19 @@ function gv_rebuild_measure_nav_for_segment(_seg_idx) {
     if (!is_array(_segs) || _seg_idx < 0 || _seg_idx >= array_length(_segs)) return;
     var _seg = _segs[_seg_idx];
     if (!is_struct(_seg)) return;
-    var _bar_evts = _seg[$ "bar_events"];
-    if (!is_array(_bar_evts)) _bar_evts = [];
-
     // Restore per-segment snippet durations so gv_build_measure_nav_map can detect pickups.
     gv_restore_score_segment_cache(_seg_idx, false);
 
-    var _nav = gv_build_measure_nav_map(_bar_evts);
+    var _nav = (is_array(global.score_segments_sprites)
+        && _seg_idx >= 0 && _seg_idx < array_length(global.score_segments_sprites)
+        && is_struct(global.score_segments_sprites[_seg_idx]))
+        ? (global.score_segments_sprites[_seg_idx][$ "measure_nav"] ?? {}) : {};
+    if (!is_struct(_nav) || !is_array(_nav[$ "entries"] ?? []) || array_length(_nav[$ "entries"]) == 0) {
+        var _bar_evts = _seg[$ "bar_events"];
+        if (!is_array(_bar_evts)) _bar_evts = [];
+        _nav = gv_build_measure_nav_map(_bar_evts);
+    }
+    if (!is_struct(_nav) || !is_array(_nav[$ "entries"] ?? []) || array_length(_nav[$ "entries"]) == 0) return;
     // bar_events in playback_context already have absolute times
     // (scr_playback_context_build_for_set shifts each event's time field by start_ms).
     // In set mode, clamp entries to the active segment window. This removes
@@ -1261,6 +1333,7 @@ function gv_apply_cached_segment_runtime(_seg_idx) {
     global.score_override_groups = cache_entry[$ "override_groups"] ?? {};
 
     var nav = cache_entry[$ "measure_nav"];
+    global.timeline_state.structural_measure_starts = cache_entry[$ "structural_measure_starts"] ?? [];
     global.timeline_state.measure_nav_entries = nav[$ "entries"] ?? [];
     global.timeline_state.measure_nav_parts = nav[$ "parts"] ?? [1];
     global.timeline_state.measure_nav_pickup_by_part = nav[$ "pickup_by_part"] ?? {};
@@ -1296,30 +1369,28 @@ function gv_build_set_measure_nav_all() {
     var _flat = [];
 
     // Snapshot the globals that gv_build_measure_nav_map() reads so we can restore them.
-    var _saved_durations    = variable_global_exists("score_snippet_durations")  ? global.score_snippet_durations  : [];
     var _saved_upm          = variable_global_exists("score_units_per_measure")  ? real(global.score_units_per_measure) : 0;
-    var _saved_has_pickup   = variable_global_exists("score_has_pickup") ? global.score_has_pickup : false;
     var _saved_measure_ms   = (variable_global_exists("timeline_state") && is_struct(global.timeline_state)
                                 && variable_struct_exists(global.timeline_state, "measure_ms"))
                              ? real(global.timeline_state.measure_ms) : 1000;
+    var _saved_structural_starts = (variable_global_exists("timeline_state") && is_struct(global.timeline_state)
+                                && variable_struct_exists(global.timeline_state, "structural_measure_starts"))
+                             ? global.timeline_state.structural_measure_starts : [];
 
     for (var _si = 0; _si < _seg_n; _si++) {
         var _seg = _segs[_si];
         if (!is_struct(_seg)) continue;
 
         // Load per-segment snippet data so gv_build_measure_nav_map uses the right durations/upm.
+        var _cache = undefined;
         if (variable_global_exists("score_segments_sprites")
             && is_array(global.score_segments_sprites)
             && _si < array_length(global.score_segments_sprites)
             && is_struct(global.score_segments_sprites[_si])) {
-            var _cache = global.score_segments_sprites[_si];
-            global.score_snippet_durations  = _cache.durations ?? [];
-            global.score_units_per_measure  = real(_cache.units_per_measure ?? 0);
-            if (variable_global_exists("score_has_pickup")) global.score_has_pickup = bool(_cache[$ "has_pickup"] ?? false);
+            _cache = global.score_segments_sprites[_si];
+            global.score_units_per_measure = real(_cache[$ "units_per_measure"] ?? 0);
         } else {
-            global.score_snippet_durations  = [];
-            global.score_units_per_measure  = 0;
-            if (variable_global_exists("score_has_pickup")) global.score_has_pickup = false;
+            global.score_units_per_measure = 0;
         }
 
         // Derive measure_ms for this segment from its BPM/meter.
@@ -1333,17 +1404,117 @@ function gv_build_set_measure_nav_all() {
             global.timeline_state.measure_ms = _seg_mms;
         }
 
+        var _seg_bars = is_struct(_cache) ? (_cache[$ "bars"] ?? []) : [];
+        var _seg_durations = gv_score_bars_duration_array(_seg_bars);
+        var _seg_s = real(_seg[$ "start_ms"] ?? 0);
+        var _seg_e = real(_seg[$ "end_ms"] ?? _seg_s);
+        var _seg_content_e = real(_seg[$ "content_end_ms"] ?? _seg_e);
+        var _seg_t = string(_seg[$ "title"] ?? _seg[$ "filename"] ?? "");
+
+        var _timing_durations = _seg_durations;
+        var _dur_n = array_length(_timing_durations);
+        var _dur_total_units = 0;
+        for (var _dui = 0; _dui < _dur_n; _dui++) {
+            _dur_total_units += max(0.0001, real(_timing_durations[_dui]));
+        }
+        var _seg_len_ms = max(1, _seg_content_e - _seg_s);
+        var _dur_ms_per_unit = (_dur_total_units > 0)
+            ? (_seg_len_ms / _dur_total_units)
+            : (_seg_len_ms / max(1, _dur_n));
+
+        var _dur_t = _seg_s;
+        var _display_measure = 0;
+        var _seg_structural_starts = [];
+        for (var _dsi = 0; _dsi < _dur_n; _dsi++) {
+            var _dur_units = max(0.0001, real(_timing_durations[_dsi]));
+            var _is_pickup = _dsi < array_length(_seg_bars)
+                && string(_seg_bars[_dsi][$ "role"] ?? "") == "pickup";
+            var _display_m = 0;
+            if (_is_pickup) {
+                _display_m = 0;
+            } else {
+                _display_measure += 1;
+                _display_m = _display_measure;
+            }
+
+            array_push(_seg_structural_starts, {
+                m: _display_m,
+                p: 1,
+                b: 1,
+                t: _dur_t,
+                seq: _dsi,
+                seg_idx: _si,
+                seg_title: _seg_t,
+                seg_start_ms: _seg_s,
+                seg_content_end_ms: _seg_content_e,
+                seg_end_ms: _seg_e
+            });
+            _dur_t += max(1, _dur_units * _dur_ms_per_unit);
+        }
+
         var _bar_evts = _seg[$ "bar_events"];
         if (!is_array(_bar_evts)) _bar_evts = [];
 
-        var _nav = gv_build_measure_nav_map(_bar_evts);
-        if (!is_struct(_nav) || !is_array(_nav.entries)) continue;
+        if (array_length(_seg_structural_starts) <= 0 && array_length(_bar_evts) > 0) {
+            for (var _bei = 0; _bei < array_length(_bar_evts); _bei++) {
+                var _bev = _bar_evts[_bei];
+                if (!is_struct(_bev)) continue;
+                var _btype = string(_bev[$ "marker_type"] ?? "");
+                if (_btype == "bar") {
+                    array_push(_seg_structural_starts, {
+                        m: floor(real(_bev[$ "measure"] ?? 1)),
+                        p: floor(real(_bev[$ "part"] ?? 1)),
+                        b: 1,
+                        t: gv_evt_time_ms(_bev),
+                        seq: array_length(_seg_structural_starts),
+                        seg_idx: _si,
+                        seg_title: _seg_t,
+                        seg_start_ms: _seg_s,
+                        seg_content_end_ms: _seg_content_e,
+                        seg_end_ms: _seg_e
+                    });
+                }
+            }
+        }
+
+        if (variable_global_exists("timeline_state") && is_struct(global.timeline_state)) {
+            global.timeline_state.structural_measure_starts = _seg_structural_starts;
+        }
+
+        var _nav = gv_build_canonical_measure_nav_map(_bar_evts);
+        if (!is_struct(_nav)) _nav = { entries: [], parts: [1], pickup_by_part: {} };
+        var _nav_entries = (variable_struct_exists(_nav, "entries") && is_array(_nav.entries))
+            ? _nav.entries : [];
+
+        if (array_length(_nav_entries) <= 0 && array_length(_seg_structural_starts) > 0) {
+            for (var _ssi = 0; _ssi < array_length(_seg_structural_starts); _ssi++) {
+                var _ss = _seg_structural_starts[_ssi];
+                var _ss_next = (_ssi + 1 < array_length(_seg_structural_starts))
+                    ? real(_seg_structural_starts[_ssi + 1].t)
+                    : real(_ss.t) + _seg_mms;
+                array_push(_nav_entries, {
+                    measure: floor(real(_ss.m)),
+                    part: floor(real(_ss.p)),
+                    loop_iteration: 0,
+                    start_ms: real(_ss.t),
+                    end_ms: _ss_next,
+                    status: 0,
+                    struct_idx: _ssi,
+                    canonical_seq: _ssi
+                });
+            }
+            _nav.entries = _nav_entries;
+            _nav.parts = [1];
+            _nav.pickup_by_part = {};
+        }
+
+        if (array_length(_nav_entries) <= 0) continue;
 
         var _seg_start = real(_seg[$ "start_ms"] ?? 0);
         var _seg_end = real(_seg[$ "end_ms"] ?? 0);
         var _trimmed_entries = [];
-        for (var _trim_i = 0; _trim_i < array_length(_nav.entries); _trim_i++) {
-            var _trim_entry = _nav.entries[_trim_i];
+        for (var _trim_i = 0; _trim_i < array_length(_nav_entries); _trim_i++) {
+            var _trim_entry = _nav_entries[_trim_i];
             if (!is_struct(_trim_entry)) continue;
             var _trim_start = real(_trim_entry[$ "start_ms"] ?? 0);
             if (_seg_end > 0 && _trim_start >= _seg_end - 0.001) continue;
@@ -1358,7 +1529,7 @@ function gv_build_set_measure_nav_all() {
             var _trim_last = array_length(_trimmed_entries) - 1;
             _trimmed_entries[_trim_last].end_ms = max(real(_trimmed_entries[_trim_last].start_ms), _seg_end);
         }
-        _nav.entries = gv_measure_nav_normalize_struct_idx(_trimmed_entries);
+        variable_struct_set(_nav, "entries", gv_measure_nav_normalize_struct_idx(_trimmed_entries));
 
         if (variable_global_exists("score_segments_sprites")
             && is_array(global.score_segments_sprites)
@@ -1366,15 +1537,17 @@ function gv_build_set_measure_nav_all() {
             && is_struct(global.score_segments_sprites[_si])) {
             var _runtime_cache = global.score_segments_sprites[_si];
             var _model = gv_build_tune_structure_model_from_measure_nav(_nav);
+            _runtime_cache.structural_measure_starts = _seg_structural_starts;
             _runtime_cache.measure_nav = _nav;
             _runtime_cache.tune_structure_model = _model;
             _runtime_cache.tune_structure_model_parity = gv_tune_structure_build_parity(_nav, _model);
             global.score_segments_sprites[_si] = _runtime_cache;
         }
 
-        var _en = array_length(_nav.entries);
+        _nav_entries = variable_struct_get(_nav, "entries");
+        var _en = array_length(_nav_entries);
         for (var _ei = 0; _ei < _en; _ei++) {
-            var _entry = _nav.entries[_ei];
+            var _entry = _nav_entries[_ei];
             if (!is_struct(_entry)) continue;
             // Deep-copy the struct so segment-transition trimming of timeline_state doesn't corrupt this table.
             array_push(_flat, {
@@ -1389,11 +1562,10 @@ function gv_build_set_measure_nav_all() {
     }
 
     // Restore globals to their pre-call state.
-    global.score_snippet_durations  = _saved_durations;
     global.score_units_per_measure  = _saved_upm;
-    if (variable_global_exists("score_has_pickup")) global.score_has_pickup = _saved_has_pickup;
     if (variable_global_exists("timeline_state") && is_struct(global.timeline_state)) {
         global.timeline_state.measure_ms = _saved_measure_ms;
+        global.timeline_state.structural_measure_starts = _saved_structural_starts;
     }
 
     // Sort by start_ms so the binary-style scan in gv_get_current_planned_measure works.
@@ -1507,7 +1679,7 @@ function gv_ensure_timeline_cfg_defaults() {
         variable_struct_set(global.timeline_cfg, "show_structure_row", true);
     }
     if (!variable_struct_exists(global.timeline_cfg, "tune_channel")) {
-        variable_struct_set(global.timeline_cfg, "tune_channel", 2);
+        variable_struct_set(global.timeline_cfg, "tune_channel", gv_get_structural_channel());
     }
     if (!variable_struct_exists(global.timeline_cfg, "tune_show_other_parts_ghost")) {
         variable_struct_set(global.timeline_cfg, "tune_show_other_parts_ghost", false);
@@ -1534,7 +1706,7 @@ function gv_ensure_timeline_cfg_defaults() {
         variable_struct_set(global.timeline_cfg, "tune_structure_model_parity_log", false);
     }
     if (!variable_struct_exists(global.timeline_cfg, "now_ratio")) {
-        variable_struct_set(global.timeline_cfg, "now_ratio", 0.33);
+        variable_struct_set(global.timeline_cfg, "now_ratio", 1 / 3);
     }
     if (!variable_struct_exists(global.timeline_cfg, "audio_output_offset_ms")) {
         variable_struct_set(global.timeline_cfg, "audio_output_offset_ms", 0);
@@ -1638,7 +1810,7 @@ function gv_ensure_timeline_cfg_defaults() {
         variable_struct_set(global.timeline_cfg, "score_lane_debug_file_log", false);
     }
     if (!variable_struct_exists(global.timeline_cfg, "score_lane_debug_file_path")) {
-        variable_struct_set(global.timeline_cfg, "score_lane_debug_file_path", "score_lane_debug.log");
+        variable_struct_set(global.timeline_cfg, "score_lane_debug_file_path", scr_path("debug") + "score_lane_debug.log");
     }
     if (!variable_struct_exists(global.timeline_cfg, "score_lane_anchor_guides_enabled")) {
         variable_struct_set(global.timeline_cfg, "score_lane_anchor_guides_enabled", true);
@@ -1653,7 +1825,7 @@ function gv_ensure_timeline_cfg_defaults() {
         variable_struct_set(global.timeline_cfg, "score_lane_anchor_guide_width", 1);
     }
     if (!variable_struct_exists(global.timeline_cfg, "score_lane_snap_pixels")) {
-        // Preserve subpixel score-lane motion; content-window mapping handles measure-to-measure alignment.
+        // Preserve subpixel score-lane motion across cached measure transforms.
         variable_struct_set(global.timeline_cfg, "score_lane_snap_pixels", false);
     }
     if (!variable_struct_exists(global.timeline_cfg, "score_render_plan_debug_log")) {
@@ -1763,12 +1935,12 @@ function gv_ensure_timeline_cfg_defaults() {
 }
 
 /// @function gv_is_bagpipe_tune_channel(_channel)
-/// @description Return true if the channel number is one of the bagpipe tune channels (2-5).
+/// @description Return true if the channel number belongs to a selectable pipe voice in the voice registry.
 /// @param {real} _channel  MIDI channel index.
 /// @returns {bool}
 function gv_is_bagpipe_tune_channel(_channel) {
-    var ch = floor(real(_channel));
-    return (ch >= 2 && ch <= 5);
+    var _entry = voice_registry_entry_for_channel(_channel);
+    return !is_undefined(_entry) && _entry.selectable;
 }
 
 /// @function gv_notebeam_sync_window_from_cfg()
@@ -2007,18 +2179,27 @@ function gv_notebeam_pan_by_steps(_steps) {
     return true;
 }
 
-/// @function gv_get_target_tune_channel()
-/// @description Return the active bagpipe tune channel from timeline_cfg.tune_channel (clamped to 2 if out of range).
-/// @returns {real}  Tune channel index (2-5).
-/// @reads  global.timeline_cfg.tune_channel
-function gv_get_target_tune_channel() {
+/// @function gv_get_structural_channel()
+/// @description Return the permanent structural authority channel: the melody pipe voice.
+/// @returns {real}  Melody pipe MIDI channel.
+/// @reads  scr_voice_registry.gml static voice table
+function gv_get_structural_channel() {
+    var _entry = voice_registry_entry_for_voice("pipes_melody");
+    return is_undefined(_entry) ? 2 : real(variable_struct_get(_entry, "channel"));
+}
+
+/// @function gv_get_score_channel()
+/// @description Return the player-selected scorable pipe channel from timeline_cfg.tune_channel.
+/// @returns {real}  Selected score channel, or the melody pipe channel when invalid.
+/// @reads  global.timeline_cfg.tune_channel, scr_voice_registry.gml static voice table
+function gv_get_score_channel() {
     var cfg = gv_ensure_timeline_cfg_defaults();
 
     var target = variable_struct_exists(cfg, "tune_channel")
         ? floor(real(cfg.tune_channel))
-        : 2;
+        : gv_get_structural_channel();
 
-    if (!gv_is_bagpipe_tune_channel(target)) return 2;
+    if (!gv_is_bagpipe_tune_channel(target)) return gv_get_structural_channel();
     return target;
 }
 
@@ -2026,11 +2207,11 @@ function gv_get_target_tune_channel() {
 /// @description Count distinct positive score-measure labels present on note_on events for the selected tune channel.
 /// @param {array} _events Planned events array.
 /// @returns {real} Distinct playable measure count for the selected tune channel, or 0 when unavailable.
-/// @reads global.timeline_cfg.tune_channel (via gv_get_target_tune_channel)
+/// @reads global.timeline_cfg.tune_channel (via gv_get_score_channel)
 function gv_count_selected_channel_score_measures(_events) {
     if (!is_array(_events)) return 0;
 
-    var _target_channel = gv_get_target_tune_channel();
+    var _target_channel = gv_get_score_channel();
     if (!gv_is_bagpipe_tune_channel(_target_channel)) return 0;
 
     var _seen_measures = {};
@@ -2511,6 +2692,20 @@ function gv_gameviz_controls_can_interact() {
 
     var review_mode = variable_struct_exists(global.timeline_state, "review_mode") && global.timeline_state.review_mode;
     return review_mode;
+}
+
+/// @function gv_gameviz_score_visibility_can_interact()
+/// @description Allow the score toggle in a prepared stationary timeline as well as idle and review.
+/// @returns {bool} True when score visibility can be changed.
+/// @reads global.timeline_state.active, global.timeline_state.review_mode, global.timeline_state.running, global.tune_scheduler_active
+/// @writes none
+/// @objects none
+/// @callers gv_draw_gameviz_controls_panel, gv_handle_gameviz_controls_click
+function gv_gameviz_score_visibility_can_interact() {
+    if (gv_gameviz_controls_can_interact()) return true;
+    return variable_struct_exists(global.timeline_state, "running")
+        && !bool(global.timeline_state.running)
+        && !(variable_global_exists("tune_scheduler_active") && bool(global.tune_scheduler_active));
 }
 
 /// @function gv_gameviz_point_in_rect(_mx, _my, _r)
@@ -3049,9 +3244,7 @@ function gv_perf_summary_get_latest(_force_refresh = false) {
         return cache.summary;
     }
 
-    var perf_root = script_exists(asset_get_index("scr_data_paths_get_category_root"))
-        ? scr_data_paths_get_category_root("performances")
-        : "datafiles/performances/";
+    var perf_root = scr_path("performances");
     if (string_copy(perf_root, string_length(perf_root), 1) != "/") {
         perf_root += "/";
     }
@@ -3456,15 +3649,19 @@ function gv_gameviz_draw_perf_summary_popup(_x1, _y1, _x2, _y2, _summary, _repla
 }
 
 /// @function gv_draw_gameviz_controls_panel(_x1, _y1, _x2, _y2)
-/// @description Draw the gameviz controls buttons panel (ghost-mode toggle, overlay-mode, judges) within the given rect.
+/// @description Draw the score visibility toggle and review controls within the given rect.
 /// @param {real} _x1  Left edge.
 /// @param {real} _y1  Top edge.
 /// @param {real} _x2  Right edge.
 /// @param {real} _y2  Bottom edge.
-/// @reads  global.timeline_state.playback_complete, global.timeline_cfg
+/// @returns {undefined}
+/// @reads  global.timeline_state.playback_complete/active/review_mode/running, global.timeline_cfg, global.tune_scheduler_active
+/// @writes draw state, global.timeline_cfg defaults, performance summary cache
+/// @objects gameviz controls anchor
+/// @callers obj_field_base Draw event
 function gv_draw_gameviz_controls_panel(_x1, _y1, _x2, _y2) {
     var layout = gv_gameviz_controls_get_layout(_x1, _y1, _x2, _y2);
-    var can_interact = gv_gameviz_controls_can_interact();
+    var can_interact = gv_gameviz_score_visibility_can_interact();
     var score_mode = gv_get_timeline_score_visibility_mode();
     var score_images_visible = (score_mode == 0);
     var label = score_images_visible ? "Score" : "Marker";
@@ -3511,13 +3708,15 @@ function gv_draw_gameviz_controls_panel(_x1, _y1, _x2, _y2) {
 /// @param {real} _x2  Panel right edge.
 /// @param {real} _y2  Panel bottom edge.
 /// @returns {bool}  true if click was consumed.
-/// @reads  global.timeline_state.playback_complete, global.timeline_cfg
+/// @reads  global.timeline_state.playback_complete/active/review_mode/running, global.timeline_cfg, global.tune_scheduler_active
 /// @writes global.timeline_cfg.timeline_score_visibility_mode, global.timeline_cfg.notebeam_postplay_overlay_mode, global.timeline_cfg.scoring_panel_visible, global.timeline_state.score_detail_popup, global.timeline_state.perf_summary_popup
+/// @objects gameviz controls anchor
+/// @callers obj_field_base Mouse event
 function gv_handle_gameviz_controls_click(_mx, _my, _x1, _y1, _x2, _y2) {
     var layout = gv_gameviz_controls_get_layout(_x1, _y1, _x2, _y2);
 
     if (gv_gameviz_point_in_rect(_mx, _my, layout.btn_toggle)) {
-        if (!gv_gameviz_controls_can_interact()) return false;
+        if (!gv_gameviz_score_visibility_can_interact()) return false;
         gv_cycle_timeline_score_visibility_mode();
         return true;
     }
@@ -3848,6 +4047,7 @@ global.gv_timeline_step_tick_ref = gv_timeline_step_tick;
 
     var review_mode = variable_struct_exists(global.timeline_state, "review_mode") && global.timeline_state.review_mode;
     if (review_mode) return true;
+    if (!bool(global.timeline_state[$ "running"] ?? false)) return true;
 
     var playhead_lag_ms = 0;
     if (variable_struct_exists(cfg, "playhead_audio_lag_ms")) {
@@ -3964,12 +4164,12 @@ global.gv_timeline_step_tick_ref = gv_timeline_step_tick;
 /// @description Return the visibility mode for planned spans on a given channel: 0=hidden, 1=ghost, 2=focus.
 /// @param {real} _channel  MIDI channel to check.
 /// @returns {real}  0, 1, or 2.
-/// @reads  global.timeline_cfg.tune_channel (via gv_get_target_tune_channel and gv_use_tune_ghost_parts)
+/// @reads  global.timeline_cfg.tune_channel (via gv_get_score_channel and gv_use_tune_ghost_parts)
 function gv_get_tune_span_visibility_state(_channel) {
     var ch = floor(real(_channel));
     if (!gv_is_bagpipe_tune_channel(ch)) return 0;
 
-    var target_ch = gv_get_target_tune_channel();
+    var target_ch = gv_get_score_channel();
     if (ch == target_ch) return 2;
 
     if (gv_use_tune_ghost_parts()) return 1;
@@ -4149,12 +4349,429 @@ function gv_build_planned_spans(_events) {
     return _spans;
 }
 
+/// @function gv_score_bars_duration_array(_bars)
+/// @description Return bar durations from compiled L0 structure.bars for score rendering.
+/// @param {array} _bars Bar-faithful compiled score structure
+/// @returns {array} Duration units, index-aligned with score images
+function gv_score_bars_duration_array(_bars) {
+    var _out = [];
+    if (!is_array(_bars)) return _out;
+    for (var _i = 0; _i < array_length(_bars); _i++) {
+        var _bar = _bars[_i];
+        if (is_struct(_bar)) array_push(_out, max(0.0001, real(_bar[$ "duration_units"] ?? 0)));
+    }
+    return _out;
+}
+
+/// @function gv_score_structural_bars(_bars)
+/// @description Return score bars with opening pickup fragments removed from structural rows.
+/// @param {array} _bars Compiled bar-faithful score structure
+/// @returns {array} Full/complement bars used for measure numbering and score spans
+function gv_score_structural_bars(_bars) {
+    var _out = [];
+    if (!is_array(_bars)) return _out;
+    for (var _i = 0; _i < array_length(_bars); _i++) {
+        var _bar = _bars[_i];
+        if (!is_struct(_bar)) continue;
+        if (_i == 0 && string(_bar[$ "role"] ?? "") == "pickup") continue;
+        array_push(_out, _bar);
+    }
+    return _out;
+}
+
+/// @function gv_structural_tail_span_ms(_starts, _events)
+/// @description Resolve the final structural row's duration from compiled bar units scaled by observed row spacing, then from real event times. Never derived from meter/BPM.
+/// @param {array} _starts Canonical structural measure starts.
+/// @param {array} [_events] Planned events used as an end-of-tune fallback.
+/// @returns {real} Final row duration in ms, or -1 when unresolvable.
+/// @reads global.score_structure_bars
+function gv_structural_tail_span_ms(_starts, _events = undefined) {
+    if (!is_array(_starts)) return -1;
+    var _n = array_length(_starts);
+    if (_n <= 0 || !is_struct(_starts[_n - 1])) return -1;
+
+    var _last_t = real(_starts[_n - 1][$ "t"] ?? -1);
+    if (_last_t < 0) return -1;
+
+    var _prev_span = -1;
+    if (_n >= 2 && is_struct(_starts[_n - 2])) {
+        _prev_span = _last_t - real(_starts[_n - 2][$ "t"] ?? _last_t);
+    }
+
+    // Compiled bars carry the real length of the final bar; observed spacing supplies ms per unit.
+    var _bars = variable_global_exists("score_structure_bars")
+        ? gv_score_structural_bars(global.score_structure_bars)
+        : [];
+    if (_prev_span > 1 && array_length(_bars) >= _n) {
+        var _prev_units = real(_bars[_n - 2][$ "duration_units"] ?? 0);
+        var _last_units = real(_bars[_n - 1][$ "duration_units"] ?? 0);
+        if (_prev_units > 0 && _last_units > 0) {
+            return (_prev_span / _prev_units) * _last_units;
+        }
+    }
+
+    if (is_array(_events)) {
+        var _end_ms = -1;
+        for (var _i = 0; _i < array_length(_events); _i++) {
+            var _ev = _events[_i];
+            if (!is_struct(_ev)) continue;
+            var _t = gv_evt_time_ms(_ev);
+            if (_t > _end_ms) _end_ms = _t;
+        }
+        if (_end_ms > _last_t + 1) return _end_ms - _last_t;
+    }
+
+    return (_prev_span > 1) ? _prev_span : -1;
+}
+
+/// @function gv_structural_window_tail_span_ms(_starts, _events)
+/// @description Final-row span for window lookups, falling back to meter-derived measure_ms only when no structural or event source resolves.
+/// @param {array} _starts Canonical structural measure starts.
+/// @param {array} [_events] Planned events used as an end-of-tune fallback.
+/// @returns {real} Positive span in ms.
+function gv_structural_window_tail_span_ms(_starts, _events = undefined) {
+    var _span = gv_structural_tail_span_ms(_starts, _events);
+    if (_span > 0) return _span;
+    return (variable_global_exists("timeline_state") && is_struct(global.timeline_state))
+        ? max(1, real(global.timeline_state[$ "measure_ms"] ?? 1000))
+        : 1000;
+}
+
+/// @function gv_build_canonical_score_spans(_structural_starts, _selected_keys, _loop_start_ms)
+/// @description Project cached canonical structural starts into score-image spans.
+///              Structural starts own measure identity, sequence identity, and boundaries;
+///              selection keys only decide which rows repeat. Runtime loop timing remains
+///              outside this function.
+/// @param {array} _structural_starts Cached structural_measure_starts rows.
+/// @param {struct} [_selected_keys] Optional part:measure selection map; empty means all rows.
+/// @param {real} [_loop_start_ms] Loop start used to mark prelude rows non-repeatable.
+/// @returns {array} Canonical score rows with consecutive start/end times.
+function gv_build_canonical_score_spans(_structural_starts, _selected_keys = {}, _loop_start_ms = -1) {
+    var _rows = [];
+    if (!is_array(_structural_starts)) return _rows;
+
+    for (var _i = 0; _i < array_length(_structural_starts); _i++) {
+        var _start = _structural_starts[_i];
+        if (!is_struct(_start)) continue;
+        var _measure = floor(real(_start[$ "m"] ?? -1));
+        var _part = max(1, floor(real(_start[$ "p"] ?? 1)));
+        var _key = string(_part) + ":" + string(_measure);
+        var _selection_active = is_struct(_selected_keys)
+            && array_length(variable_struct_get_names(_selected_keys)) > 0;
+        var _has_selection = _selection_active && variable_struct_exists(_selected_keys, _key);
+        var _is_prelude = _loop_start_ms >= 0 && real(_start[$ "t"] ?? -1) < _loop_start_ms;
+        if (_selection_active
+            && !_has_selection && !_is_prelude) continue;
+
+        var _t_start = real(_start[$ "t"] ?? -1);
+        if (_t_start < 0) continue;
+        var _t_end;
+        if (_i + 1 < array_length(_structural_starts)) {
+            _t_end = real(_structural_starts[_i + 1][$ "t"] ?? _t_start);
+        } else {
+            _t_end = _t_start + gv_structural_window_tail_span_ms(_structural_starts);
+        }
+        array_push(_rows, {
+            m: _measure,
+            p: _part,
+            b: 1,
+            t: _t_start,
+            seq: floor(real(_start[$ "seq"] ?? _i)),
+            seg_idx: -1,
+            seg_title: "",
+            seg_start_ms: _t_start,
+            seg_end_ms: max(_t_start + 0.001, _t_end),
+            loop_repeatable: !_selection_active || _has_selection
+        });
+    }
+    return _rows;
+}
+
+/// @function gv_score_plan_unit_to_time(_points, _unit)
+/// @description Resolve a canonical unit boundary against projected beat-marker timestamps.
+/// @param {array} _points Ordered {units, time} points.
+/// @param {real} _unit Written unit position.
+/// @returns {real} Projected time, or -1 when no mapping is available.
+function gv_score_plan_unit_to_time(_points, _unit) {
+    if (!is_array(_points) || array_length(_points) < 2) return -1;
+    var _count = array_length(_points);
+    for (var _i = 0; _i < _count; _i++) {
+        var _point = _points[_i];
+        if (abs(real(_point[$ "units"] ?? 0) - _unit) <= 0.001) {
+            return real(_point[$ "time"] ?? -1);
+        }
+    }
+
+    var _left = _points[0];
+    var _right = _points[1];
+    if (_unit > real(_points[_count - 1][$ "units"] ?? 0)) {
+        _left = _points[_count - 2];
+        _right = _points[_count - 1];
+    } else {
+        for (var _i = 0; _i + 1 < _count; _i++) {
+            var _candidate_left = _points[_i];
+            var _candidate_right = _points[_i + 1];
+            var _left_units = real(_candidate_left[$ "units"] ?? 0);
+            var _right_units = real(_candidate_right[$ "units"] ?? 0);
+            if (_unit >= _left_units && _unit <= _right_units) {
+                _left = _candidate_left;
+                _right = _candidate_right;
+                break;
+            }
+        }
+    }
+
+    var _left_units = real(_left[$ "units"] ?? 0);
+    var _right_units = real(_right[$ "units"] ?? 0);
+    var _unit_width = _right_units - _left_units;
+    if (_unit_width <= 0) return -1;
+    var _unit_ratio = (_unit - _left_units) / _unit_width;
+    var _left_time = real(_left[$ "time"] ?? -1);
+    var _right_time = real(_right[$ "time"] ?? -1);
+    if (_left_time < 0 || _right_time < _left_time) return -1;
+    return _left_time + ((_right_time - _left_time) * _unit_ratio);
+}
+
+/// @function gv_score_plan_time_to_unit(_items, _time_ms)
+/// @description Resolve playback time to the written-unit coordinate carried by score-plan spans.
+/// @param {array} _items Written-span render-plan items.
+/// @param {real} _time_ms Playback time in milliseconds.
+/// @returns {real} Written-unit coordinate, or -1 when unavailable.
+function gv_score_plan_time_to_unit(_items, _time_ms) {
+    if (!is_array(_items) || array_length(_items) <= 0) return -1;
+    var _count = array_length(_items);
+    for (var _i = 0; _i < _count; _i++) {
+        var _item = _items[_i];
+        if (!is_struct(_item) || !variable_struct_exists(_item, "written_span_index")) continue;
+        var _start_time = real(_item[$ "playback_start_ms"] ?? -1);
+        var _end_time = real(_item[$ "playback_end_ms"] ?? -1);
+        var _start_units = real(_item[$ "written_start_units"] ?? 0);
+        var _end_units = real(_item[$ "written_end_units"] ?? 0);
+        if (_start_time < 0 || _end_time <= _start_time || _end_units <= _start_units) continue;
+        if (_time_ms >= _start_time && _time_ms <= _end_time) {
+            var _time_ratio = (_time_ms - _start_time) / (_end_time - _start_time);
+            return _start_units + ((_end_units - _start_units) * _time_ratio);
+        }
+    }
+
+    var _first = _items[0];
+    var _last = _items[_count - 1];
+    if (!is_struct(_first) || !is_struct(_last)) return -1;
+    if (_time_ms < real(_first[$ "playback_start_ms"] ?? -1)) {
+        var _first_start = real(_first[$ "playback_start_ms"] ?? -1);
+        var _first_end = real(_first[$ "playback_end_ms"] ?? -1);
+        var _first_units = real(_first[$ "written_start_units"] ?? 0);
+        var _last_units = real(_first[$ "written_end_units"] ?? 0);
+        if (_first_end <= _first_start) return -1;
+        return _first_units + ((_time_ms - _first_start) * (_last_units - _first_units) / (_first_end - _first_start));
+    }
+
+    var _last_start = real(_last[$ "playback_start_ms"] ?? -1);
+    var _last_end = real(_last[$ "playback_end_ms"] ?? -1);
+    var _last_start_units = real(_last[$ "written_start_units"] ?? 0);
+    var _last_end_units = real(_last[$ "written_end_units"] ?? 0);
+    if (_last_end <= _last_start) return -1;
+    return _last_end_units + ((_time_ms - _last_end) * (_last_end_units - _last_start_units) / (_last_end - _last_start));
+}
+
+/// @function gv_score_plan_resolve_opening_pickup_image_index()
+/// @description Resolve the selected score manifest's reserved opening-pickup image index.
+/// @returns {real} Image index, or -1 when no opening pickup image is declared.
+/// @reads global.tune.tune_data.score_manifest, selected score channel
+/// @writes none
+/// @objects global.tune
+/// @callers gv_score_plan_written_geometry_signature, gv_score_plan_build_written_span_items
+function gv_score_plan_resolve_opening_pickup_image_index() {
+    if (!variable_global_exists("tune") || !instance_exists(global.tune)
+        || !variable_instance_exists(global.tune, "tune_data")) return -1;
+
+    var _tune_data = variable_instance_get(global.tune, "tune_data");
+    if (!is_struct(_tune_data)) return -1;
+    var _manifest = _tune_data[$ "score_manifest"] ?? undefined;
+    if (!is_struct(_manifest)) return -1;
+
+    var _resolved_source = scr_score_manifest_resolve_source(_manifest, gv_get_score_channel());
+    var _pickup_manifest = _resolved_source[$ "manifest"] ?? _manifest;
+    if (!is_struct(_pickup_manifest)) return -1;
+
+    if (variable_struct_exists(_pickup_manifest, "pickup_image_index")) {
+        var _declared_index = floor(real(_pickup_manifest[$ "pickup_image_index"] ?? -1));
+        if (_declared_index >= 0) return _declared_index;
+    }
+
+    return bool(_pickup_manifest[$ "has_pickup"] ?? false) ? 0 : -1;
+}
+
+/// @function gv_score_plan_written_geometry_signature(_bars, _playback_map, _pickup_image_index)
+/// @description Build a stable cache key component from written span boundaries and score-image mappings.
+/// @param {array} _bars Canonical structure.bars array.
+/// @param {array} _playback_map Playback sequence-to-image map.
+/// @param {real} _pickup_image_index Reserved opening-pickup image index, or -1 when absent.
+/// @returns {string} Deterministic written geometry signature.
+/// @writes none
+/// @callers gv_score_plan_build_written_span_items, gv_draw_timeline_canvas_overlay
+function gv_score_plan_written_geometry_signature(_bars, _playback_map, _pickup_image_index) {
+    var _signature = "wgeom3|pickup=" + string(floor(real(_pickup_image_index)));
+    if (is_array(_bars)) {
+        for (var _i = 0; _i < array_length(_bars); _i++) {
+            var _bar = _bars[_i];
+            if (!is_struct(_bar)) continue;
+            _signature += "|" + string(floor(real(_bar[$ "bar_index"] ?? _i)));
+            _signature += ":" + string_format(real(_bar[$ "start_units"] ?? 0), 0, 4);
+            _signature += "-" + string_format(real(_bar[$ "end_units"] ?? 0), 0, 4);
+            _signature += ":" + string(_bar[$ "measure_uid"] ?? "");
+            _signature += ":" + string(_bar[$ "role"] ?? "");
+        }
+    }
+    if (is_array(_playback_map)) {
+        _signature += "|map";
+        for (var _i = 0; _i < array_length(_playback_map); _i++) {
+            _signature += ":" + string(floor(real(_playback_map[_i])));
+        }
+    }
+    return _signature;
+}
+
+/// @function gv_score_plan_build_written_span_items(_events, _bars, _playback_map)
+/// @description Build normal single-tune score-plan items from canonical written spans and projected beat markers; report unresolved opening-pickup identity.
+/// @param {array} _events Projected playback events with beat marker timestamps.
+/// @param {array} _bars Canonical structure.bars array in written order.
+/// @param {array} _playback_map Playback sequence-to-image map.
+/// @returns {struct} {ok, items, geometry_signature, reason}
+/// @reads global.tune.tune_data.compiled.beat_grid, global.tune.tune_data.score_manifest
+/// @writes debug output when opening-pickup identity is unresolved
+/// @objects global.tune
+/// @callers gv_score_plan_prebuild_single_tune, gv_draw_timeline_canvas_overlay
+function gv_score_plan_build_written_span_items(_events, _bars, _playback_map) {
+    var _pickup_image_index = gv_score_plan_resolve_opening_pickup_image_index();
+    var _result = {
+        ok: false,
+        items: [],
+        geometry_signature: gv_score_plan_written_geometry_signature(_bars, _playback_map, _pickup_image_index),
+        reason: ""
+    };
+    if (!is_array(_events) || !is_array(_bars) || array_length(_bars) <= 0) {
+        _result.reason = "missing_events_or_written_bars";
+        return _result;
+    }
+
+    var _tune_data = undefined;
+    if (variable_global_exists("tune") && instance_exists(global.tune)
+        && variable_instance_exists(global.tune, "tune_data")) {
+        _tune_data = variable_instance_get(global.tune, "tune_data");
+    }
+    var _compiled = is_struct(_tune_data) ? (_tune_data[$ "compiled"] ?? undefined) : undefined;
+    var _beat_grid = is_struct(_compiled) ? (_compiled[$ "beat_grid"] ?? undefined) : undefined;
+    var _beats = is_struct(_beat_grid) ? (_beat_grid[$ "beats"] ?? []) : [];
+    if (!is_array(_beats) || array_length(_beats) <= 1) {
+        _result.reason = "compiled_beat_grid_unavailable";
+        return _result;
+    }
+
+    var _points = [];
+    for (var _bi = 0; _bi < array_length(_beats); _bi++) {
+        var _beat = _beats[_bi];
+        if (!is_struct(_beat)) continue;
+        var _beat_uid = string(_beat[$ "beat_uid"] ?? "");
+        if (_beat_uid == "") continue;
+        var _beat_time = -1;
+        var _beat_occurrence_ambiguous = false;
+        for (var _ei = 0; _ei < array_length(_events); _ei++) {
+            var _event = _events[_ei];
+            if (!is_struct(_event) || string(_event[$ "type"] ?? "") != "marker") continue;
+            if (string(_event[$ "beat_uid"] ?? "") != _beat_uid) continue;
+            var _candidate_time = gv_evt_time_ms(_event);
+            if (_beat_time < 0) {
+                _beat_time = _candidate_time;
+            } else if (abs(_candidate_time - _beat_time) > 0.001) {
+                _beat_occurrence_ambiguous = true;
+            }
+        }
+        if (_beat_occurrence_ambiguous) {
+            _result.reason = "multiple_projected_times_for_beat_" + _beat_uid;
+            return _result;
+        }
+        if (_beat_time >= 0) {
+            array_push(_points, {
+                units: real(_beat[$ "units_from_start"] ?? 0),
+                time: _beat_time
+            });
+        }
+    }
+    if (array_length(_points) <= 1) {
+        _result.reason = "projected_beat_markers_unavailable";
+        return _result;
+    }
+
+    var _has_opening_pickup = string(_bars[0][$ "role"] ?? "") == "pickup";
+    if (_has_opening_pickup && _pickup_image_index < 0) {
+        show_debug_message("[SCORE_PLAN] Opening pickup image identity unavailable; preserving its written span without an image.");
+    }
+    var _seq = 0;
+    for (var _bar_i = 0; _bar_i < array_length(_bars); _bar_i++) {
+        var _bar = _bars[_bar_i];
+        if (!is_struct(_bar)) continue;
+        var _is_opening_pickup = _bar_i == 0 && _has_opening_pickup;
+        var _start_units = real(_bar[$ "start_units"] ?? 0);
+        var _end_units = real(_bar[$ "end_units"] ?? _start_units);
+        var _start_time = gv_score_plan_unit_to_time(_points, _start_units);
+        var _end_time = gv_score_plan_unit_to_time(_points, _end_units);
+        if (_start_time < 0 || _end_time <= _start_time) {
+            _result.reason = "written_boundary_time_unavailable_at_span_" + string(_bar_i);
+            _result.items = [];
+            return _result;
+        }
+
+        var _item_seq = _is_opening_pickup ? -1 : _seq;
+        var _image_index = _is_opening_pickup ? _pickup_image_index : _seq;
+        if (!_is_opening_pickup && is_array(_playback_map) && array_length(_playback_map) > 0) {
+            _image_index = (_seq < array_length(_playback_map))
+                ? floor(real(_playback_map[_seq]))
+                : -1;
+        }
+        var _measure_uid = string(_bar[$ "measure_uid"] ?? "");
+        var _measure_ref = tune_uid_parse_measure(_measure_uid);
+        var _measure = is_struct(_measure_ref) ? real(_measure_ref[$ "expanded_index"] ?? -1) : -1;
+        var _part = is_struct(_measure_ref) ? max(1, real(_measure_ref[$ "part_id"] ?? 1)) : 1;
+        array_push(_result.items, {
+            m: _measure,
+            p: _part,
+            b: 1,
+            t: _start_time,
+            seq: _item_seq,
+            seg_idx: -1,
+            seg_title: "",
+            seg_start_ms: _start_time,
+            seg_end_ms: _end_time,
+            playback_start_ms: _start_time,
+            playback_end_ms: _end_time,
+            written_span_index: floor(real(_bar[$ "bar_index"] ?? _bar_i)),
+            written_role: string(_bar[$ "role"] ?? "full"),
+            written_is_pickup: bool(_bar[$ "is_pickup"] ?? false),
+            score_image_index: _image_index,
+            written_start_units: _start_units,
+            written_end_units: _end_units,
+            written_duration_units: max(0, real(_bar[$ "duration_units"] ?? (_end_units - _start_units))),
+            measure_uid: _measure_uid
+        });
+        if (!_is_opening_pickup) _seq += 1;
+    }
+    if (array_length(_result.items) <= 0) {
+        _result.reason = "no_playable_written_spans";
+        return _result;
+    }
+    _result.ok = true;
+    return _result;
+}
+
 /// @function gv_score_plan_prebuild_single_tune(_planned_events)
 /// @description Prebuild and persist a single-tune, non-loop score render plan at bind time to reduce first-draw cache misses.
 /// @param {array} _planned_events Planned events array for the run.
 /// @returns {bool} True when a plan was built and persisted.
-/// @reads global.timeline_state, global.timeline_cfg, global.loop_runtime_active, global.METRONOME_CONFIG, global.score_snippet_durations, global.score_playback_map, global.score_has_pickup, global.score_units_per_measure
+/// @reads global.timeline_state, global.timeline_cfg, global.loop_runtime_active, global.METRONOME_CONFIG, global.score_structure_bars, global.score_has_pickup, global.score_units_per_measure, global.tune.tune_data.score_manifest
 /// @writes global.timeline_state.score_render_plan, global.timeline_state.score_render_plan_needs_rebuild, global.timeline_state.score_render_plan_pending_reason, global.timeline_state.score_render_plan_stats, global.timeline_state.score_lane_layout_cache_single, global.timeline_state.structural_measure_starts
+/// @objects global.timeline_state, global.tune
+/// @callers gv_bind_timeline_on_tune_start, single-tune playback preparation
 function gv_score_plan_prebuild_single_tune(_planned_events) {
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return false;
 
@@ -4163,17 +4780,13 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
         && string(global.playback_context[$ "mode"] ?? "") == "set";
     if (_is_set_mode) return false;
 
-    var _single_tune_loop_runtime = variable_global_exists("loop_runtime_active")
-        && bool(global.loop_runtime_active);
-    if (_single_tune_loop_runtime) return false;
-
     var _events = is_array(_planned_events) ? _planned_events : [];
     if (array_length(_events) <= 0) {
         _events = gv_get_planned_events_for_viz();
     }
     if (!is_array(_events) || array_length(_events) <= 0) return false;
 
-    var _selected_tune_channel = gv_get_target_tune_channel();
+    var _selected_tune_channel = gv_get_score_channel();
     var _selected_playable_measure_count = gv_count_selected_channel_score_measures(_events);
 
     var _skip_met = variable_global_exists("METRONOME_CONFIG") && is_struct(global.METRONOME_CONFIG);
@@ -4208,9 +4821,16 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
             var _marker_type = string(_ev[$ "marker_type"] ?? "");
             var _marker_beat = floor(real(_ev[$ "beat"] ?? 0));
             var _marker_frac = real(_ev[$ "beat_fraction"] ?? 0);
-            _is_measure_start = (_marker_type == "bar") || (_marker_type == "beat" && _marker_beat == 1 && abs(_marker_frac) <= 0.001);
+            if (_marker_type != "countin_beat") {
+                _is_measure_start = (_marker_type == "bar") || (_marker_type == "beat" && _marker_beat == 1 && abs(_marker_frac) <= 0.001);
+            }
         }
-        if (!_is_measure_start && _allow_note_fallback_single && _etype == "note_on") _is_measure_start = true;
+        if (!_is_measure_start && _allow_note_fallback_single && _etype == "note_on") {
+            var _ch = variable_struct_exists(_ev, "channel") ? real(_ev.channel) : 0;
+            if (!_skip_met || _ch != _met_ch) {
+                _is_measure_start = true;
+            }
+        }
         if (!_is_measure_start) continue;
 
         var _et = gv_evt_time_ms(_ev);
@@ -4252,145 +4872,87 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
             - real(variable_struct_get(_measure_starts[_nm - 2], "t")));
     }
 
-    var _structural_durations = (variable_global_exists("score_snippet_durations")
-        && is_array(global.score_snippet_durations)) ? global.score_snippet_durations : [];
-    var _structural_duration_count = array_length(_structural_durations);
-    var _target_map_count = (variable_global_exists("score_playback_map")
-        && is_array(global.score_playback_map)) ? array_length(global.score_playback_map) : 0;
+    var _raw_structural_bars = variable_global_exists("score_structure_bars")
+        ? global.score_structure_bars : [];
+    var _structural_bars = gv_score_structural_bars(_raw_structural_bars);
+    var _structural_bar_count = array_length(_structural_bars);
 
-    if (_structural_duration_count > 0 && _nm > 0) {
-        var _units_per_measure = variable_global_exists("score_units_per_measure")
-            ? real(global.score_units_per_measure)
-            : 0;
-        var _marker_measure_ms = max(1, real(variable_struct_get(_measure_starts[0], "t")));
-        if (_nm >= 2) {
-            _marker_measure_ms = max(1,
-                real(variable_struct_get(_measure_starts[1], "t"))
-                - real(variable_struct_get(_measure_starts[0], "t")));
+    if (_structural_bar_count > 0 && _nm > _structural_bar_count) {
+        var _structural_first_index = _nm - _structural_bar_count;
+        var _structural_event_starts = [];
+        for (var _structural_event_i = _structural_first_index; _structural_event_i < _nm; _structural_event_i++) {
+            array_push(_structural_event_starts, _measure_starts[_structural_event_i]);
         }
-        var _ms_per_unit = _units_per_measure > 0 ? (_marker_measure_ms / _units_per_measure) : 1;
-
-        var _first_is_pickup = variable_global_exists("score_has_pickup") && global.score_has_pickup;
-        var _structural_cap_count = _structural_duration_count;
-        if (_selected_playable_measure_count > 0) {
-            var _cap_with_pickup = _selected_playable_measure_count + (_first_is_pickup ? 1 : 0);
-            _structural_cap_count = min(_structural_duration_count, _cap_with_pickup);
-        }
-
-        var _structural_measure_starts = [];
-        var _observed_first_measure_raw = floor(real(variable_struct_get(_measure_starts[0], "m")));
-        var _observed_first_measure = _observed_first_measure_raw;
-        if (_observed_first_measure < 1) _observed_first_measure = 1;
-        var _structural_t = real(variable_struct_get(_measure_starts[0], "t"));
-        var _missing_lead_count = _observed_first_measure - 1;
-        if (_missing_lead_count > 0) {
-            var _lead_back_ms = 0;
-            var _lead_limit = min(_missing_lead_count, _structural_cap_count);
-            for (var _lead_i = 0; _lead_i < _lead_limit; _lead_i++) {
-                _lead_back_ms += max(1, real(_structural_durations[_lead_i]) * _ms_per_unit);
-            }
-            _structural_t -= _lead_back_ms;
-        }
-        if (_first_is_pickup && _observed_first_measure_raw >= 1) {
-            _structural_t -= max(1, real(_structural_durations[0]) * _ms_per_unit);
-        }
-
-        var _next_measure_num = 1;
-        for (var _sd_i = 0; _sd_i < _structural_cap_count; _sd_i++) {
-            var _duration_units = real(_structural_durations[_sd_i]);
-            var _is_pickup_snippet = (_sd_i == 0)
-                && (_units_per_measure > 0)
-                && (_duration_units < (_units_per_measure - 0.02));
-            var _structural_m = _next_measure_num;
-            if (_is_pickup_snippet) {
-                _structural_m = (_sd_i <= 0) ? 0 : max(1, _next_measure_num - 1);
-            }
-
-            array_push(_structural_measure_starts, {
-                m: _structural_m,
-                p: 1,
-                b: 1,
-                t: _structural_t,
-                seq: _sd_i,
-                seg_idx: -1,
-                seg_title: "",
-                seg_start_ms: -1,
-                seg_end_ms: -1
-            });
-
-            var _duration_ms = max(1, _duration_units * _ms_per_unit);
-            _structural_t += _duration_ms;
-            if (!_is_pickup_snippet) {
-                _next_measure_num += 1;
-            }
-        }
-
-        _measure_starts = _structural_measure_starts;
+        _measure_starts = _structural_event_starts;
         _nm = array_length(_measure_starts);
-        if (_nm >= 2) {
-            _fallback_measure_ms = max(1,
-                real(variable_struct_get(_measure_starts[_nm - 1], "t"))
-                - real(variable_struct_get(_measure_starts[_nm - 2], "t")));
-        }
-        global.timeline_state.structural_measure_starts = _measure_starts;
-    } else {
-        global.timeline_state.structural_measure_starts = [];
     }
 
-    if (_structural_duration_count <= 0 && _target_map_count > 0 && _nm > 0) {
-        while (_nm > _target_map_count) {
-            var _drop_idx = -1;
-            for (var _gi = 1; _gi < _nm; _gi++) {
-                var _m_prev = floor(real(variable_struct_get(_measure_starts[_gi - 1], "m")));
-                var _m_cur = floor(real(variable_struct_get(_measure_starts[_gi], "m")));
-                if (_m_cur == _m_prev) {
-                    _drop_idx = _gi;
-                    break;
-                }
-            }
-            if (_drop_idx < 0) {
-                var _min_gap = 1000000000;
-                for (var _gg = 1; _gg < _nm; _gg++) {
-                    var _gap = real(variable_struct_get(_measure_starts[_gg], "t"))
-                        - real(variable_struct_get(_measure_starts[_gg - 1], "t"));
-                    if (_gap < _min_gap) {
-                        _min_gap = _gap;
-                        _drop_idx = _gg;
-                    }
-                }
-            }
-            if (_drop_idx < 0) break;
-            var _compact = [];
-            for (var _ki = 0; _ki < _nm; _ki++) {
-                if (_ki == _drop_idx) continue;
-                array_push(_compact, _measure_starts[_ki]);
-            }
-            _measure_starts = _compact;
-            _nm = array_length(_measure_starts);
-        }
-
-        while (_nm < _target_map_count) {
-            var _last = _measure_starts[_nm - 1];
-            var _last_t = real(variable_struct_get(_last, "t"));
-            var _last_m = floor(real(variable_struct_get(_last, "m")));
-            array_push(_measure_starts, {
-                m: _last_m + 1,
-                p: floor(real(variable_struct_get(_last, "p"))),
-                b: 1,
-                t: _last_t + _fallback_measure_ms,
-                seq: _nm,
-                seg_idx: floor(real(variable_struct_get(_last, "seg_idx"))),
-                seg_title: string(variable_struct_get(_last, "seg_title")),
-                seg_start_ms: real(variable_struct_get(_last, "seg_start_ms")),
-                seg_end_ms: real(variable_struct_get(_last, "seg_end_ms"))
-            });
-            _nm = array_length(_measure_starts);
-        }
+    for (var _canonical_index = 0; _canonical_index < _nm; _canonical_index++) {
+        var _canonical_start = _measure_starts[_canonical_index];
+        variable_struct_set(_canonical_start, "seq", _canonical_index);
+        variable_struct_set(_canonical_start, "seg_start_ms", real(variable_struct_get(_canonical_start, "t")));
     }
+    _measure_starts = gv_build_canonical_score_spans(_measure_starts);
+    _nm = array_length(_measure_starts);
+    if (_nm >= 2) {
+        _fallback_measure_ms = max(1,
+            real(variable_struct_get(_measure_starts[_nm - 1], "t"))
+            - real(variable_struct_get(_measure_starts[_nm - 2], "t")));
+    }
+    global.timeline_state.structural_measure_starts = _measure_starts;
 
     if (_nm <= 0) return false;
-    for (var _ri = 0; _ri < _nm; _ri++) {
-        variable_struct_set(_measure_starts[_ri], "seq", _ri);
+    var _score_playback_map = variable_global_exists("score_playback_map")
+        && is_array(global.score_playback_map)
+        ? global.score_playback_map : [];
+    var _written_span_plan = gv_score_plan_build_written_span_items(
+        _events, _raw_structural_bars, _score_playback_map);
+    if (!_written_span_plan[$ "ok"]) {
+        show_debug_message("[SCORE_PLAN] Written-span geometry unavailable: "
+            + string(_written_span_plan[$ "reason"] ?? "unknown"));
+        return false;
+    }
+    var _render_items = _written_span_plan[$ "items"];
+    var _written_geometry_signature = string(_written_span_plan[$ "geometry_signature"] ?? "");
+    for (var _ri = 0; _ri < array_length(_render_items); _ri++) {
+        var _render_item = _render_items[_ri];
+        var _precomputed_sprite_idx = floor(real(_render_item[$ "score_image_index"] ?? -1));
+
+        if (variable_global_exists("score_lane_sprites")
+            && is_array(global.score_lane_sprites)
+            && _precomputed_sprite_idx >= 0
+            && _precomputed_sprite_idx < array_length(global.score_lane_sprites)) {
+            var _precomputed_sprite = global.score_lane_sprites[_precomputed_sprite_idx];
+            if (sprite_exists(_precomputed_sprite)) {
+                var _precomputed_sprite_w = max(1, sprite_get_width(_precomputed_sprite));
+                var _precomputed_sprite_h = max(1, sprite_get_height(_precomputed_sprite));
+                var _precomputed_anchor_ratios = [];
+                var _precomputed_meta = (variable_global_exists("score_lane_meta")
+                    && is_array(global.score_lane_meta)
+                    && _precomputed_sprite_idx < array_length(global.score_lane_meta))
+                    ? global.score_lane_meta[_precomputed_sprite_idx]
+                    : undefined;
+                if (is_struct(_precomputed_meta)
+                    && variable_struct_exists(_precomputed_meta, "beat_anchors")
+                    && is_array(_precomputed_meta[$ "beat_anchors"])) {
+                    var _precomputed_anchors = _precomputed_meta[$ "beat_anchors"];
+                    for (var _pai = 0; _pai < array_length(_precomputed_anchors); _pai++) {
+                        var _precomputed_anchor = _precomputed_anchors[_pai];
+                        array_push(_precomputed_anchor_ratios,
+                            is_real(_precomputed_anchor)
+                                ? real(_precomputed_anchor) / _precomputed_sprite_w
+                                : undefined);
+                    }
+                }
+
+                variable_struct_set(_render_item, "precomputed_sprite", _precomputed_sprite);
+                variable_struct_set(_render_item, "precomputed_sprite_idx", _precomputed_sprite_idx);
+                variable_struct_set(_render_item, "precomputed_sprite_w", _precomputed_sprite_w);
+                variable_struct_set(_render_item, "precomputed_sprite_h", _precomputed_sprite_h);
+                variable_struct_set(_render_item, "precomputed_meta", _precomputed_meta);
+                variable_struct_set(_render_item, "precomputed_beat_anchor_ratios", _precomputed_anchor_ratios);
+            }
+        }
     }
 
     var _zoom_preset_idx = (variable_global_exists("timeline_cfg")
@@ -4401,27 +4963,22 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
     var _ms_ahead = real(global.timeline_state[$ "ms_ahead"] ?? 0);
     var _ms_behind = real(global.timeline_state[$ "ms_behind"] ?? 0);
     var _score_cache_event_count = array_length(_events);
-    var _score_cache_pbmap_count = (variable_global_exists("score_playback_map") && is_array(global.score_playback_map))
-        ? array_length(global.score_playback_map)
+    var _score_cache_bar_count = (variable_global_exists("score_structure_bars") && is_array(global.score_structure_bars))
+        ? array_length(global.score_structure_bars)
         : 0;
-    var _score_cache_dur_count = (variable_global_exists("score_snippet_durations") && is_array(global.score_snippet_durations))
-        ? array_length(global.score_snippet_durations)
-        : 0;
-    var _score_cache_has_pickup = variable_global_exists("score_has_pickup") && bool(global.score_has_pickup);
     var _score_layout_cache_key = string(_zoom_preset_idx)
         + "|" + string_format(_ms_ahead, 0, 3)
         + "|" + string_format(_ms_behind, 0, 3)
         + "|ch=" + string(_selected_tune_channel)
         + "|selm=" + string(_selected_playable_measure_count)
         + "|" + string(_score_cache_event_count)
-        + "|" + string(_score_cache_pbmap_count)
-        + "|" + string(_score_cache_dur_count)
-        + "|" + string(_score_cache_has_pickup)
+        + "|bars=" + string(_score_cache_bar_count)
+        + "|" + _written_geometry_signature
         + "|" + string(floor(gv_get_planned_end_ms()));
 
     global.timeline_state.score_lane_layout_cache_single = {
         key: _score_layout_cache_key,
-        measure_starts: _measure_starts,
+        measure_starts: _render_items,
         fallback_measure_ms: _fallback_measure_ms,
         structural_measure_starts: variable_struct_exists(global.timeline_state, "structural_measure_starts")
             ? global.timeline_state.structural_measure_starts
@@ -4429,19 +4986,23 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
     };
 
     global.timeline_state.score_render_plan = {
-        version: 1,
+        version: 2,
+        written_geometry_version: 3,
+        geometry_signature: _written_geometry_signature,
         valid: true,
         status: "ready",
         reason: "bind_prebuild",
         mode: "tune",
         built_for_loop: false,
-        target_tune_channel: _selected_tune_channel,
+        score_channel: _selected_tune_channel,
         selected_channel_measure_count: _selected_playable_measure_count,
         source_event_count: array_length(_events),
+        bar_count: variable_global_exists("score_structure_bars") && is_array(global.score_structure_bars)
+            ? array_length(global.score_structure_bars) : 0,
         built_at_ms: timing_get_engine_now_ms(),
         fallback_measure_ms: _fallback_measure_ms,
         seg_raw_measure_counts: [],
-        items: _measure_starts
+        items: _render_items
     };
     global.timeline_state.score_render_plan_needs_rebuild = false;
     global.timeline_state.score_render_plan_pending_reason = "";
@@ -4490,6 +5051,8 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
     var _measure_ms = gv_measure_ms(_bpm_safe, _meter_num, _meter_den);
 
     global.timeline_state.active = true;
+    // Only a bind that follows a successful tune_start may advance the playhead.
+    global.timeline_state.running = variable_global_exists("tune_scheduler_active") && bool(global.tune_scheduler_active);
     global.timeline_state.playhead_ms = 0;
     global.timeline_state.current_measure = 1;
     global.timeline_state.bpm = _bpm_safe;
@@ -4553,14 +5116,7 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
         global.timeline_state.loop_session = _ls_reset;
     }
     if (_bind_single_loop_runtime) {
-        var _loop_cache = gv_build_loop_runtime_cache(_planned_events);
-        global.timeline_state.loop_runtime_cache = _loop_cache;
-        if (is_struct(_loop_cache)
-            && bool(_loop_cache[$ "valid"] ?? false)
-            && is_array(_loop_cache[$ "measure_starts"])
-            && array_length(_loop_cache[$ "measure_starts"]) > 0) {
-            global.timeline_state.structural_measure_starts = _loop_cache[$ "measure_starts"];
-        }
+        global.timeline_state.loop_runtime_cache = gv_build_loop_runtime_cache(_planned_events);
     }
 
     // Force beat-lane marker cache rebuild for the new run.
@@ -4568,8 +5124,40 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
     global.timeline_beat_positions_event_count = -1;
     global.timeline_beat_positions_signature = "";
 
-    var _measure_nav = gv_build_measure_nav_map(_planned_events);
-    gv_measure_nav_apply_to_timeline_state(_measure_nav);
+    global.timeline_state.score_lane_layout_cache_single = {};
+    global.timeline_state.score_render_plan = {
+        version: 2,
+        written_geometry_version: 0,
+        valid: false,
+        status: "pending",
+        reason: "bind_tune_start",
+        mode: _bind_set_mode ? "set" : "tune",
+        built_for_loop: _bind_single_loop_runtime,
+        source_event_count: array_length(_planned_events),
+        built_at_ms: timing_get_engine_now_ms(),
+        items: []
+    };
+    global.timeline_state.score_render_plan_stats = {
+        hits: 0,
+        misses: 0,
+        builds: 0,
+        invalidations: 0,
+        last_log_ms: 0,
+        last_reason: "bind_tune_start"
+    };
+    global.timeline_state.score_render_plan_needs_rebuild = true;
+    global.timeline_state.score_render_plan_pending_reason = "bind_tune_start";
+
+    // Establish structural starts and measure nav for the active mode
+    if (!_bind_set_mode) {
+        // Loop runs keep the base-tune canonical table built during playback preparation.
+        if (!_bind_single_loop_runtime) gv_score_plan_prebuild_single_tune(_planned_events);
+        var _measure_nav = gv_build_measure_nav_map(_planned_events);
+        gv_measure_nav_apply_to_timeline_state(_measure_nav);
+    } else {
+        gv_apply_cached_segment_runtime(0);
+    }
+
     global.timeline_state.measure_nav_scroll_row = 0;
     global.timeline_state.measure_nav_total_rows = 0;
     global.timeline_state.measure_nav_view_rows = 0;
@@ -4687,31 +5275,6 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
     }
     global.timeline_state.nowline_planned_pulse_cues = _pulse_cues;
     global.timeline_state.nowline_planned_pulse_i = 0;
-    global.timeline_state.score_lane_layout_cache_single = {};
-    global.timeline_state.score_render_plan = {
-        version: 1,
-        valid: false,
-        status: "pending",
-        reason: "bind_tune_start",
-        mode: _bind_set_mode ? "set" : "tune",
-        built_for_loop: _bind_single_loop_runtime,
-        source_event_count: array_length(_planned_events),
-        built_at_ms: timing_get_engine_now_ms(),
-        items: []
-    };
-    global.timeline_state.score_render_plan_stats = {
-        hits: 0,
-        misses: 0,
-        builds: 0,
-        invalidations: 0,
-        last_log_ms: 0,
-        last_reason: "bind_tune_start"
-    };
-    global.timeline_state.score_render_plan_needs_rebuild = true;
-    global.timeline_state.score_render_plan_pending_reason = "bind_tune_start";
-    if (!_bind_set_mode && !_bind_single_loop_runtime) {
-        gv_score_plan_prebuild_single_tune(_planned_events);
-    }
 
     if (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg)) {
         variable_struct_set(global.timeline_cfg, "notebeam_view_offset_target_ms", 0);
@@ -4724,9 +5287,9 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
 
 
 /// @function gv_resolve_loaded_tune_timing()
-/// @description Resolve BPM and meter from the best available tune metadata source (selected_tune, tune_meta, or global.tune).
+/// @description Resolve BPM and meter for timeline binds: Phase-6 tune_metadata first, with the effective runtime BPM taking precedence so every bind matches start_play.
 /// @returns {struct}  Struct with fields: bpm, meter.
-/// @reads  global.selected_tune, global.tune_meta, global.tune
+/// @reads  global.selected_tune, global.tune_meta, global.tune, global.current_bpm
 function gv_resolve_loaded_tune_timing() {
     var _bpm = 120;
     var _meter = "4/4";
@@ -4753,6 +5316,22 @@ function gv_resolve_loaded_tune_timing() {
         } else if (variable_struct_exists(_src, "time_signature")) {
             _meter = string(_src.time_signature);
         }
+    }
+
+    if (variable_global_exists("tune") && !is_struct(global.tune) && instance_exists(global.tune)
+        && variable_instance_exists(global.tune, "tune_data")) {
+        var _tune_data = variable_instance_get(global.tune, "tune_data");
+        var _tune_meta = is_struct(_tune_data) ? (_tune_data[$ "tune_metadata"] ?? undefined) : undefined;
+        if (is_struct(_tune_meta)) {
+            var _meta_tempo = real(_tune_meta[$ "tempo_default"] ?? 0);
+            if (_meta_tempo > 0) _bpm = _meta_tempo;
+            var _meta_meter = string(_tune_meta[$ "meter"] ?? "");
+            if (string_pos("/", _meta_meter) > 0) _meter = _meta_meter;
+        }
+    }
+
+    if (variable_global_exists("current_bpm") && real(global.current_bpm) > 0) {
+        _bpm = real(global.current_bpm);
     }
 
     _bpm = max(1, _bpm);
@@ -5217,6 +5796,7 @@ function gv_on_tune_playback_finished(_final_time_ms = -1) {
     }
 
     global.timeline_state.playback_complete = true;
+    global.timeline_state.running = false;
     global.timeline_state.review_mode = true;
     global.timeline_state.review_end_ms = end_ms;
     global.timeline_state.review_measure_offset = 0;
@@ -5402,7 +5982,7 @@ function map_time_to_context(_time_ms) {
             }
         }
 
-        if (is_struct(hit)) {
+        if (is_struct(hit) && gv_structural_diagnostics_fallback_enabled()) {
             out.part = max(1, floor(real(variable_struct_exists(hit, "part") ? variable_struct_get(hit, "part") : 1)));
             out.measure = floor(real(variable_struct_exists(hit, "owner_measure")
                 ? variable_struct_get(hit, "owner_measure")
@@ -5412,6 +5992,8 @@ function map_time_to_context(_time_ms) {
         }
     }
 
+    // Normal playback resolves identity through canonical measure-nav entries built from
+    // structural_measure_starts. Loop segments remain timing/phase inputs only.
     if (out.measure < 1) {
         var m = gv_measure_at_ms(t);
         if (m >= 1) {
@@ -5537,6 +6119,32 @@ function map_context_to_window(_measure_ref_key) {
 
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state) || m < 1) return out;
 
+    var _starts = global.timeline_state[$ "structural_measure_starts"] ?? [];
+    if (is_array(_starts) && array_length(_starts) > 0) {
+        for (var _start_index = 0; _start_index < array_length(_starts); _start_index++) {
+            var _start = _starts[_start_index];
+            if (!is_struct(_start)) continue;
+            if (max(1, floor(real(_start[$ "p"] ?? 1))) != p) continue;
+            if (floor(real(_start[$ "m"] ?? -1)) != m) continue;
+            var _start_ms = real(_start[$ "t"] ?? 0);
+            var _end_ms = (_start_index + 1 < array_length(_starts))
+                ? real(_starts[_start_index + 1][$ "t"] ?? _start_ms)
+                : _start_ms + gv_structural_window_tail_span_ms(_starts);
+            out.found = true;
+            out.nav_idx = floor(real(_start[$ "seq"] ?? _start_index));
+            out.owner_nav_idx = out.nav_idx;
+            out.start_ms = _start_ms;
+            out.end_ms = max(_start_ms + 0.001, _end_ms);
+            out.timeline_start_ms = out.start_ms;
+            out.timeline_end_ms = out.end_ms;
+            out.owner_start_ms = out.start_ms;
+            out.owner_end_ms = out.end_ms;
+            out.source = "canonical_structural_starts";
+            return out;
+        }
+    }
+    if (!gv_structural_diagnostics_fallback_enabled()) return out;
+
     if (variable_struct_exists(global.timeline_state, "loop_session")
         && is_struct(global.timeline_state.loop_session)
         && bool(global.timeline_state.loop_session.active ?? false)) {
@@ -5638,6 +6246,20 @@ function map_context_to_window(_measure_ref_key) {
 /// @reads  global.timeline_state.measure_nav_entries
 function gv_measure_at_ms(_ms) {
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return -1;
+    var _starts = global.timeline_state[$ "structural_measure_starts"] ?? [];
+    if (is_array(_starts) && array_length(_starts) > 0) {
+        for (var _start_index = 0; _start_index < array_length(_starts); _start_index++) {
+            var _start_row = _starts[_start_index];
+            if (!is_struct(_start_row)) continue;
+            var _start_ms = real(_start_row[$ "t"] ?? 0);
+            var _end_ms = (_start_index + 1 < array_length(_starts))
+                ? real(_starts[_start_index + 1][$ "t"] ?? _start_ms)
+                : _start_ms + gv_structural_window_tail_span_ms(_starts);
+            if (_ms >= _start_ms && _ms < _end_ms) return floor(real(_start_row[$ "m"] ?? -1));
+        }
+        return -1;
+    }
+    if (!gv_structural_diagnostics_fallback_enabled()) return -1;
     var entries = variable_struct_exists(global.timeline_state, "measure_nav_entries")
         ? global.timeline_state.measure_nav_entries : [];
     if (!is_array(entries)) return -1;
@@ -5677,6 +6299,8 @@ function gv_measure_at_ms(_ms) {
 function gv_measure_nav_find_local_idx(_ms, _measure_num) {
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return -1;
     if (!variable_struct_exists(global.timeline_state, "measure_nav_entries") || !is_array(global.timeline_state.measure_nav_entries)) return -1;
+	if (!is_array(global.timeline_state[$ "structural_measure_starts"] ?? [])
+		&& !gv_structural_diagnostics_fallback_enabled()) return -1;
 
     var entries = global.timeline_state.measure_nav_entries;
     var target_measure = floor(real(_measure_num));
@@ -5817,14 +6441,12 @@ function gv_review_nudge_measures(_delta_measures) {
 /// @description Scan planned_spans and group consecutive embellishment spans plus the following melody note into embellishment-window structs used for live player feedback.
 /// @param {array} _planned_spans  Array of planned-span structs (from gv_build_planned_spans).
 /// @returns {array}  Array of embellishment-group structs.
-/// @reads  global.timeline_cfg.tune_channel
+/// @reads  global.timeline_cfg.tune_channel via gv_get_score_channel
 function gv_build_emb_groups(_planned_spans) {
     var groups = [];
     if (!is_array(_planned_spans)) return groups;
 
-    var tune_channel = (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg)
-        && variable_struct_exists(global.timeline_cfg, "tune_channel"))
-        ? real(global.timeline_cfg.tune_channel) : -1;
+    var tune_channel = gv_get_score_channel();
     var require_tune_channel = (tune_channel >= 0);
 
     var n = array_length(_planned_spans);
@@ -5942,6 +6564,81 @@ function gv_build_emb_groups(_planned_spans) {
 /// @description Build a measure-navigation map from planned events: produces entries[], parts[], and pickup_by_part. Each entry covers one measure with its start/end times.
 /// @param {array} _planned_events  Flat array of planned event structs.
 /// @returns {struct}  Measure-nav map with fields: entries[], parts[], pickup_by_part.
+function gv_build_canonical_measure_nav_map(_planned_events) {
+    var _result = { entries: [], parts: [], pickup_by_part: {} };
+    if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return _result;
+    var _starts = global.timeline_state[$ "structural_measure_starts"] ?? [];
+    if (!is_array(_starts) || array_length(_starts) <= 0) return _result;
+
+    var _iterations = {};
+    _iterations[$ "0"] = 0;
+    var _base_start = real(_starts[0][$ "t"] ?? 0);
+    if (is_array(_planned_events)) {
+        for (var _event_index = 0; _event_index < array_length(_planned_events); _event_index++) {
+            var _event = _planned_events[_event_index];
+            if (!is_struct(_event)) continue;
+            var _iteration = max(0, floor(real(_event[$ "loop_iteration"] ?? 0)));
+            if (_iteration <= 0) continue;
+            var _event_phase = string(_event[$ "loop_phase"] ?? "");
+            if (_event_phase == "spacer" || _event_phase == "prelude") continue;
+            var _event_m = floor(real(_event[$ "measure"] ?? -1));
+            if (_event_m < 0) continue;
+            var _event_time = gv_evt_time_ms(_event);
+            if (!variable_struct_exists(_iterations, string(_iteration))
+                || _event_time < real(_iterations[$ string(_iteration)] + _base_start)) {
+                _iterations[$ string(_iteration)] = _event_time - _base_start;
+            }
+        }
+    }
+
+    var _parts_seen = {};
+    var _nav_tail_span = gv_structural_window_tail_span_ms(_starts, _planned_events);
+    var _iteration_names = variable_struct_get_names(_iterations);
+    for (var _iteration_index = 0; _iteration_index < array_length(_iteration_names); _iteration_index++) {
+        var _iteration_key = string(_iteration_names[_iteration_index]);
+        var _iteration_offset = real(_iterations[$ _iteration_key]);
+        for (var _start_index = 0; _start_index < array_length(_starts); _start_index++) {
+            var _start = _starts[_start_index];
+            if (!is_struct(_start)) continue;
+            var _part = max(1, floor(real(_start[$ "p"] ?? 1)));
+            var _measure = floor(real(_start[$ "m"] ?? -1));
+            if (_measure < 0) continue;
+            var _next_time = (_start_index + 1 < array_length(_starts))
+                ? real(_starts[_start_index + 1][$ "t"] ?? _start[$ "t"])
+                : real(_start[$ "t"] ?? 0) + _nav_tail_span;
+            var _entry = {
+                measure: _measure,
+                part: _part,
+                loop_iteration: max(0, floor(real(_iteration_key))),
+                start_ms: real(_start[$ "t"] ?? 0) + _iteration_offset,
+                end_ms: _next_time + _iteration_offset,
+                status: 0,
+                struct_idx: floor(real(_start[$ "seq"] ?? _start_index)),
+                canonical_seq: floor(real(_start[$ "seq"] ?? _start_index))
+            };
+            array_push(_result.entries, _entry);
+            if (!variable_struct_exists(_parts_seen, string(_part))) {
+                _parts_seen[$ string(_part)] = true;
+                array_push(_result.parts, _part);
+            }
+            if (_measure == 0) _result.pickup_by_part[$ string(_part)] = true;
+        }
+    }
+    for (var _part_index = 0; _part_index < array_length(_result.parts); _part_index++) {
+        var _part_key = string(_result.parts[_part_index]);
+        if (!variable_struct_exists(_result.pickup_by_part, _part_key)) _result.pickup_by_part[$ _part_key] = false;
+    }
+    return _result;
+}
+
+/// @function gv_structural_diagnostics_fallback_enabled()
+/// @description Whether legacy structural reconstruction may run for diagnostics only.
+/// @returns {bool} False during normal playback and score placement.
+function gv_structural_diagnostics_fallback_enabled() {
+    return variable_global_exists("canonical_structure_diagnostics_mode")
+        && bool(global.canonical_structure_diagnostics_mode);
+}
+
 function gv_build_measure_nav_map(_planned_events) {
     var result = {
         entries: [],
@@ -5949,6 +6646,12 @@ function gv_build_measure_nav_map(_planned_events) {
         pickup_by_part: {}
     };
     if (!is_array(_planned_events)) return result;
+
+    var _canonical_nav = gv_build_canonical_measure_nav_map(_planned_events);
+    if (is_struct(_canonical_nav) && is_array(_canonical_nav[$ "entries"]) && array_length(_canonical_nav.entries) > 0) {
+        return _canonical_nav;
+    }
+    if (!gv_structural_diagnostics_fallback_enabled()) return result;
 
     // Structural authority: canonical segmentation comes from event-bar boundaries.
     // Snippet/image metadata is rendering-only and must not define structure.
@@ -6098,7 +6801,7 @@ function gv_build_measure_nav_map(_planned_events) {
         var _m = -1;
         if (variable_struct_exists(_ev, "owner_measure")) _m = floor(real(_ev.owner_measure));
         else if (variable_struct_exists(_ev, "measure")) _m = floor(real(_ev.measure));
-        if (_m < 1) continue;
+        if (_m < 0) continue;
         var _p = 1;
         if (variable_struct_exists(_ev, "owner_part")) _p = max(1, floor(real(_ev.owner_part)));
         else if (variable_struct_exists(_ev, "part")) _p = max(1, floor(real(_ev.part)));
@@ -6594,9 +7297,6 @@ function gv_loop_resolve_boundary_endpoints(_selected_refs) {
             measure: -1,
             beat: 1,
             beat_fraction: 0,
-            nav_idx: -1,
-            time_ms: -1,
-            source: "none"
         },
         end_boundary: {
             part: 1,
@@ -7724,26 +8424,41 @@ function gv_draw_tune_structure_panel(_x1, _y1, _x2, _y2) {
         && is_array(global.timeline_state.measure_nav_entries)
         && array_length(global.timeline_state.measure_nav_entries) > 0;
     if (!_has_entries) {
-        // Use the same source resolution as timeline bind, then flatten
-        // active scheduler groups only if primary arrays are unavailable.
-        var _source_events = gv_measure_nav_resolve_source_events();
-
-        if (array_length(_source_events) > 0) {
-            var _measure_nav = gv_build_measure_nav_map(_source_events);
-            gv_measure_nav_apply_to_timeline_state(_measure_nav);
-        } else {
-            // Last-resort synthetic map so panel navigation remains usable when
-            // no source arrays are currently available.
-            var _fallback_measure_ms = variable_struct_exists(global.timeline_state, "measure_ms")
-                ? max(1, real(global.timeline_state.measure_ms))
-                : 1000;
-            var _fallback_end_ms = gv_measure_nav_resolve_end_ms_from_state();
-
-            var _synthetic_nav = gv_build_synthetic_measure_nav_map(_fallback_end_ms, _fallback_measure_ms);
-            gv_measure_nav_apply_to_timeline_state(_synthetic_nav);
+        var _is_set_init = variable_global_exists("playback_context")
+            && is_struct(global.playback_context)
+            && string(global.playback_context[$ "mode"] ?? "") == "set";
+        if (_is_set_init) {
+            gv_apply_cached_segment_runtime(0);
+        } else if (is_undefined(gv_bind_from_loaded_tune) == false) {
+            gv_bind_from_loaded_tune();
         }
 
-        gv_measure_nav_ensure_state_defaults();
+        _has_entries = variable_struct_exists(global.timeline_state, "measure_nav_entries")
+            && is_array(global.timeline_state.measure_nav_entries)
+            && array_length(global.timeline_state.measure_nav_entries) > 0;
+
+        if (!_has_entries) {
+            // Use the same source resolution as timeline bind, then flatten
+            // active scheduler groups only if primary arrays are unavailable.
+            var _source_events = gv_measure_nav_resolve_source_events();
+
+            if (array_length(_source_events) > 0) {
+                var _measure_nav = gv_build_measure_nav_map(_source_events);
+                gv_measure_nav_apply_to_timeline_state(_measure_nav);
+            } else {
+                // Last-resort synthetic map so panel navigation remains usable when
+                // no source arrays are currently available.
+                var _fallback_measure_ms = variable_struct_exists(global.timeline_state, "measure_ms")
+                    ? max(1, real(global.timeline_state.measure_ms))
+                    : 1000;
+                var _fallback_end_ms = gv_measure_nav_resolve_end_ms_from_state();
+
+                var _synthetic_nav = gv_build_synthetic_measure_nav_map(_fallback_end_ms, _fallback_measure_ms);
+                gv_measure_nav_apply_to_timeline_state(_synthetic_nav);
+            }
+
+            gv_measure_nav_ensure_state_defaults();
+        }
     }
 
     if (!variable_struct_exists(global.timeline_state, "measure_nav_entries") || !is_array(global.timeline_state.measure_nav_entries)) {
@@ -10014,7 +10729,8 @@ function gv_get_current_planned_measure(_playhead_ms) {
 
         // Layered loop contract: resolve by timeline segments first (time placement),
         // then return identity from segment owner fields.
-        if (variable_struct_exists(_loop_session, "timeline_segments")
+        if (gv_structural_diagnostics_fallback_enabled()
+            && variable_struct_exists(_loop_session, "timeline_segments")
             && is_array(variable_struct_get(_loop_session, "timeline_segments"))) {
             var _ls_segments = variable_struct_get(_loop_session, "timeline_segments");
             var _seg_hit_measure = -1;
@@ -10338,7 +11054,7 @@ function gv_get_current_planned_measure(_playhead_ms) {
 /// @param {int}  _measure    Measure number to query.
 /// @param {int}  _max_notes  Maximum notes to include before truncating (default 24).
 /// @returns {string}  Sequence string, or "" if unavailable.
-/// @reads  global.timeline_state.planned_spans, global.timeline_cfg.tune_channel, global.METRONOME_CONFIG
+/// @reads  global.timeline_state.planned_spans, global.timeline_cfg.tune_channel via gv_get_score_channel, global.METRONOME_CONFIG
 function gv_get_planned_sequence_for_measure(_measure, _max_notes = 24) {
     if (_measure < 1) return "";
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) return "";
@@ -10351,9 +11067,7 @@ function gv_get_planned_sequence_for_measure(_measure, _max_notes = 24) {
     var skip_metronome = variable_global_exists("METRONOME_CONFIG") && is_struct(global.METRONOME_CONFIG);
     var met_channel = skip_metronome ? real(global.METRONOME_CONFIG.channel) : -999;
 
-    var tune_channel = (variable_global_exists("timeline_cfg") && is_struct(global.timeline_cfg) && variable_struct_exists(global.timeline_cfg, "tune_channel"))
-        ? real(global.timeline_cfg.tune_channel)
-        : -1;
+    var tune_channel = gv_get_score_channel();
     var require_tune_channel = (tune_channel >= 0);
 
     var seq = "";
@@ -11098,7 +11812,7 @@ function gv_get_notebeam_underlay_surface_signature(_ctx) {
         + string_format(_ctx.ghost_parts_alpha, 0, 3) + "|"
         + string_format(_ctx.ms_behind, 0, 3) + "|"
         + string_format(_ctx.ms_ahead, 0, 3) + "|"
-        + string(_ctx.target_tune_channel) + "|"
+        + string(_ctx.score_channel) + "|"
         + string(_ctx.emb_group_count) + "|"
         + string(_ctx.planned_span_count) + "|"
         + string(_ctx.planned_event_count) + "|"
@@ -11168,8 +11882,8 @@ function gv_draw_notebeam_underlay_layers(_ctx) {
 
             var planned_channel = floor(real(ps.channel ?? -999));
             var vis_state = 0;
-            if (planned_channel >= 2 && planned_channel <= 5) {
-                if (planned_channel == _ctx.target_tune_channel) {
+            if (gv_is_bagpipe_tune_channel(planned_channel)) {
+                if (planned_channel == _ctx.score_channel) {
                     vis_state = 2;
                 } else if (_ctx.ghost_parts_enabled) {
                     vis_state = 1;
@@ -12099,9 +12813,13 @@ function gv_draw_timeline_canvas(_x1, _y1, _x2, _y2) {
 }
 
 /// @function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2)
-/// @description Draw the per-frame overlay for the timeline canvas: scrolling beat lane and now-line. Only draws when timeline is active.
+/// @description Draw the timeline overlay and independently gated score-lane diagnostics.
 /// @param {real} _x1/_y1/_x2/_y2  Canvas bounds.
-/// @reads  global.timeline_cfg, global.timeline_state.active/playhead_ms/ms_behind/ms_ahead, global.playback_context, global.loop_runtime_active
+/// @returns {undefined}
+/// @reads  global.timeline_cfg, global.timeline_state.active/playhead_ms/ms_behind/ms_ahead, global.playback_context, global.loop_runtime_active, global.tune_scheduler_active, global.PERF_DIAG_FILE_LOG_ENABLED
+/// @writes score render caches, optional diagnostic output and file
+/// @objects timeline anchor
+/// @callers obj_field_base Draw event
 function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
     // Contains all scrolling/time-sensitive content.
     var cfg = gv_ensure_timeline_cfg_defaults();
@@ -12276,7 +12994,30 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
             var _skip_met = variable_global_exists("METRONOME_CONFIG") && is_struct(global.METRONOME_CONFIG);
             var _met_ch   = _skip_met ? real(global.METRONOME_CONFIG.channel) : -999;
 
-            var _score_target_tune_channel = gv_get_target_tune_channel();
+            var _score_channel = gv_get_score_channel();
+            var _current_bar_count = 0;
+            if (_set_mode && is_array(global.score_segments_sprites)) {
+                for (var _bar_cache_i = 0; _bar_cache_i < array_length(global.score_segments_sprites); _bar_cache_i++) {
+                    var _bar_cache = global.score_segments_sprites[_bar_cache_i];
+                    if (is_struct(_bar_cache) && is_array(_bar_cache[$ "bars"] ?? [])) {
+                        _current_bar_count += array_length(_bar_cache[$ "bars"]);
+                    }
+                }
+            } else if (variable_global_exists("score_structure_bars") && is_array(global.score_structure_bars)) {
+                _current_bar_count = array_length(global.score_structure_bars);
+            }
+            var _written_geometry_signature = "";
+            if (!_set_mode && !_single_tune_loop_runtime) {
+                var _signature_bars = variable_global_exists("score_structure_bars")
+                    && is_array(global.score_structure_bars)
+                    ? global.score_structure_bars : [];
+                var _signature_map = variable_global_exists("score_playback_map")
+                    && is_array(global.score_playback_map)
+                    ? global.score_playback_map : [];
+                var _pickup_image_index = gv_score_plan_resolve_opening_pickup_image_index();
+                _written_geometry_signature = gv_score_plan_written_geometry_signature(
+                    _signature_bars, _signature_map, _pickup_image_index);
+            }
 
             // Preferred path: consume precomputed score render plan when valid.
             if (variable_struct_exists(global.timeline_state, "score_render_plan")
@@ -12288,16 +13029,29 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 var _expect_mode = _set_mode ? "set" : "tune";
                 var _plan_items = _plan[$ "items"] ?? [];
                 var _plan_loop = bool(_plan[$ "built_for_loop"] ?? false);
+                var _plan_version = floor(real(_plan[$ "version"] ?? 0));
+                var _plan_geometry_version = floor(real(_plan[$ "written_geometry_version"] ?? 0));
+                var _plan_geometry_signature = string(_plan[$ "geometry_signature"] ?? "");
+                var _plan_event_row_fallback = _plan_geometry_version == 0
+                    && string(_plan[$ "geometry_fallback_reason"] ?? "") != ""
+                    && _plan_geometry_signature == _written_geometry_signature;
                 var _plan_events = floor(real(_plan[$ "source_event_count"] ?? -1));
-                var _plan_target_channel = floor(real(_plan[$ "target_tune_channel"] ?? -1));
+                var _plan_bars = floor(real(_plan[$ "bar_count"] ?? -1));
+                var _plan_target_channel = floor(real(_plan[$ "score_channel"] ?? -1));
                 var _current_events = is_array(_events) ? array_length(_events) : 0;
                 if (bool(_plan[$ "valid"] ?? false)
+                    && _plan_version == 2
+                    && (_set_mode || _single_tune_loop_runtime
+                        || (_plan_geometry_version == 3
+                            && _plan_geometry_signature == _written_geometry_signature)
+                        || _plan_event_row_fallback)
                     && _plan_mode == _expect_mode
                     && _plan_loop == _single_tune_loop_runtime
-                    && (_set_mode || _plan_target_channel == _score_target_tune_channel)
+                    && (_set_mode || _plan_target_channel == _score_channel)
                     && is_array(_plan_items)
                     && array_length(_plan_items) > 0
-                    && (_plan_events < 0 || _plan_events == _current_events)) {
+                    && (_plan_events < 0 || _plan_events == _current_events)
+                    && _plan_bars == _current_bar_count) {
                     _measure_starts = _plan_items;
                     _nm = array_length(_measure_starts);
                     _fallback_measure_ms = max(1, real(_plan[$ "fallback_measure_ms"] ?? 1000));
@@ -12317,24 +13071,19 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     ? floor(real(variable_struct_get(cfg, "notebeam_zoom_preset_index")))
                     : -1;
                 var _score_cache_event_count = is_array(_events) ? array_length(_events) : 0;
-                var _score_cache_pbmap_count = (variable_global_exists("score_playback_map") && is_array(global.score_playback_map))
-                    ? array_length(global.score_playback_map)
+                var _score_cache_bar_count = (variable_global_exists("score_structure_bars") && is_array(global.score_structure_bars))
+                    ? array_length(global.score_structure_bars)
                     : 0;
-                var _score_cache_dur_count = (variable_global_exists("score_snippet_durations") && is_array(global.score_snippet_durations))
-                    ? array_length(global.score_snippet_durations)
-                    : 0;
-                var _score_cache_has_pickup = variable_global_exists("score_has_pickup") && bool(global.score_has_pickup);
                 var _selected_playable_measure_count = gv_count_selected_channel_score_measures(_events);
 
                 _score_layout_cache_key = string(_zoom_preset_idx)
                     + "|" + string_format(_ms_ahead, 0, 3)
                     + "|" + string_format(_ms_behind, 0, 3)
-                    + "|ch=" + string(_score_target_tune_channel)
+                    + "|ch=" + string(_score_channel)
                     + "|selm=" + string(_selected_playable_measure_count)
                     + "|" + string(_score_cache_event_count)
-                    + "|" + string(_score_cache_pbmap_count)
-                    + "|" + string(_score_cache_dur_count)
-                    + "|" + string(_score_cache_has_pickup)
+                    + "|bars=" + string(_score_cache_bar_count)
+                    + "|" + _written_geometry_signature
                     + "|" + string(floor(gv_get_planned_end_ms()));
 
                 if (variable_struct_exists(global.timeline_state, "score_lane_layout_cache_single")) {
@@ -12380,7 +13129,7 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                         && _sidx >= 0 && _sidx < array_length(global.score_segments_sprites)) {
                         _seg_cache_for_dur = global.score_segments_sprites[_sidx];
                         if (is_struct(_seg_cache_for_dur)) {
-                            _seg_durations = _seg_cache_for_dur[$ "durations"] ?? [];
+                            _seg_durations = gv_score_bars_duration_array(_seg_cache_for_dur[$ "bars"] ?? []);
                             _seg_units_per_measure = real(_seg_cache_for_dur[$ "units_per_measure"] ?? 0);
                         }
                     }
@@ -12443,13 +13192,18 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
 
                         var _dur_t = _seg_s;
                         var _display_measure = 0;
-                        var _first_is_pickup = is_struct(_seg_cache_for_dur)
-                            && bool(_seg_cache_for_dur[$ "has_pickup"] ?? false)
-                            && (_trim_head <= 0);
+                        // Detect the pickup by duration, the same test single-tune binding uses
+                        // (a first snippet shorter than a full measure), instead of trusting the
+                        // segment cache's `has_pickup` flag. When that flag didn't match reality,
+                        // every measure number in the segment was off by one even though `seq`
+                        // (and therefore the drawn image) stayed correct — a mismatch between the
+                        // displayed measure label and the image it's shown against.
+                        var _seg_bars_for_roles = _seg_cache_for_dur[$ "bars"] ?? [];
 
                         for (var _dsi = 0; _dsi < _dur_n; _dsi++) {
                             var _dur_units = max(0.0001, real(_timing_durations[_dsi]));
-                            var _is_pickup = (_dsi == 0) && _first_is_pickup;
+                            var _is_pickup = _dsi < array_length(_seg_bars_for_roles)
+                                && string(_seg_bars_for_roles[_dsi][$ "role"] ?? "") == "pickup";
                             var _display_m = 0;
                             if (_is_pickup) {
                                 _display_m = 0;
@@ -12556,9 +13310,13 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                         var _part = variable_struct_exists(_ev, "part") ? floor(real(_ev.part)) : 1;
                         var _beat = variable_struct_exists(_ev, "beat") ? floor(real(_ev.beat)) : 0;
 
-                        // In set mode we anchor displayed measures at full measures.
-                        // Ignore marker/note starts with non-positive measure labels.
-                        if (_em <= 0) continue;
+                        // Measure 0 (an internal/leading pickup) must keep its own seq slot here,
+                        // the same as the structural-duration branch above and single-tune binding:
+                        // the segment's score pbmap is built pickup-inclusive (seq 0 = pickup image,
+                        // seq 1 = first full measure; see scr_set_preprocess_and_build_playback's
+                        // seg_bar_events). Dropping measure 0 desynced _seg_seq from _seg_pbmap by
+                        // one for every tune with a pickup, shifting every later measure's image.
+                        // `_em < 0` above already excludes the missing-measure sentinel.
 
                         // Emit only starts that can map to a real score sprite for this segment.
                         if (_seg_pbmap_len > 0) {
@@ -12597,13 +13355,91 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 && is_array(variable_struct_get(_loop_session_draw, "timeline_segments"))
                 && array_length(variable_struct_get(_loop_session_draw, "timeline_segments")) > 0) {
                 var _tls = variable_struct_get(_loop_session_draw, "timeline_segments");
-                var _has_pickup_map = variable_global_exists("score_has_pickup") && bool(global.score_has_pickup);
+                var _has_pickup_map = variable_global_exists("score_structure_bars")
+                    && array_length(global.score_structure_bars) > 0
+                    && string(global.score_structure_bars[0][$ "role"] ?? "") == "pickup";
                 var _loop_runtime_start_ms = real(_loop_session_draw[$ "start_ms"] ?? -1);
+                var _canonical_seq_by_measure = {};
+                var _canonical_start_by_measure = {};
+                if (variable_struct_exists(global.timeline_state, "structural_measure_starts")
+                    && is_array(global.timeline_state.structural_measure_starts)) {
+                    var _canonical_loop_starts = global.timeline_state.structural_measure_starts;
+                    for (var _canonical_loop_index = 0; _canonical_loop_index < array_length(_canonical_loop_starts); _canonical_loop_index++) {
+                        var _canonical_loop_entry = _canonical_loop_starts[_canonical_loop_index];
+                        if (!is_struct(_canonical_loop_entry)) continue;
+                        var _canonical_loop_measure = floor(real(_canonical_loop_entry[$ "m"] ?? -1));
+                        var _canonical_loop_part = max(1, floor(real(_canonical_loop_entry[$ "p"] ?? 1)));
+                        var _canonical_loop_key = string(_canonical_loop_part) + ":" + string(_canonical_loop_measure);
+                        if (!variable_struct_exists(_canonical_seq_by_measure, _canonical_loop_key)) {
+                            _canonical_seq_by_measure[$ _canonical_loop_key] = floor(real(_canonical_loop_entry[$ "seq"] ?? _canonical_loop_index));
+                            _canonical_start_by_measure[$ _canonical_loop_key] = real(_canonical_loop_entry[$ "t"] ?? -1);
+                        }
+                    }
+                }
+
+                // Canonical span constructor: timeline segments identify which measures are
+                // selected for repetition, but compiled structural starts define every score
+                // image boundary. Do not use timeline segment start/end times as image spans.
+                var _canonical_selected = {};
+                for (var _selected_segment_index = 0; _selected_segment_index < array_length(_tls); _selected_segment_index++) {
+                    var _selected_segment = _tls[_selected_segment_index];
+                    if (!is_struct(_selected_segment)) continue;
+                    var _selected_measure = floor(real(_selected_segment[$ "owner_measure"] ?? (_selected_segment[$ "measure"] ?? -1)));
+                    var _selected_part = max(1, floor(real(_selected_segment[$ "part"] ?? 1)));
+                    if (_selected_measure >= 0) {
+                        _canonical_selected[$ (string(_selected_part) + ":" + string(_selected_measure))] = true;
+                    }
+                }
+                var _canonical_loop_rows = [];
+                var _loop_placement_rows = (is_struct(_loop_cache_draw)
+                    && is_array(_loop_cache_draw[$ "measure_starts"])
+                    && array_length(_loop_cache_draw[$ "measure_starts"]) > 0)
+                    ? _loop_cache_draw[$ "measure_starts"]
+                    : global.timeline_state.structural_measure_starts;
+                var _loop_prelude_start_ms = bool(_loop_session_draw[$ "jump_enabled"] ?? false)
+                    ? -1 : _loop_runtime_start_ms;
+                var _canonical_loop_table = _loop_placement_rows;
+                if (is_array(_canonical_loop_table) && array_length(_canonical_loop_table) > 0) {
+                    for (var _canonical_row_index = 0; _canonical_row_index < array_length(_canonical_loop_table); _canonical_row_index++) {
+                        var _canonical_row = _canonical_loop_table[_canonical_row_index];
+                        if (!is_struct(_canonical_row)) continue;
+                        var _canonical_row_measure = floor(real(_canonical_row[$ "m"] ?? -1));
+                        var _canonical_row_part = max(1, floor(real(_canonical_row[$ "p"] ?? 1)));
+                        var _canonical_row_key = string(_canonical_row_part) + ":" + string(_canonical_row_measure);
+                        var _canonical_row_selected = variable_struct_exists(_canonical_selected, _canonical_row_key);
+                        var _canonical_row_time = real(_canonical_row[$ "t"] ?? -1);
+                        var _canonical_next_time = (_canonical_row_index + 1 < array_length(_canonical_loop_table))
+                            ? real(_canonical_loop_table[_canonical_row_index + 1][$ "t"] ?? _canonical_row_time)
+                            : (_canonical_row_time + max(1, real(global.timeline_state.measure_ms ?? 1000)));
+                        var _canonical_row_prelude = _loop_runtime_start_ms > 0
+                            && _canonical_row_time >= 0 && _canonical_row_time < _loop_runtime_start_ms;
+                        if (!_canonical_row_selected && !_canonical_row_prelude) continue;
+                        array_push(_canonical_loop_rows, {
+                            m: _canonical_row_measure,
+                            p: _canonical_row_part,
+                            b: 1,
+                            t: _canonical_row_time,
+                            seq: floor(real(_canonical_row[$ "seq"] ?? _canonical_row_index)),
+                            seg_idx: -1,
+                            seg_title: "",
+                            seg_start_ms: _canonical_row_time,
+                            seg_end_ms: max(_canonical_row_time + 0.001, _canonical_next_time),
+                            loop_repeatable: _canonical_row_selected
+                        });
+                    }
+                    // The old timeline-segment span constructor below is selection-only now.
+                    _tls = [];
+                }
+
+                _canonical_loop_rows = gv_build_canonical_score_spans(
+                    _loop_placement_rows,
+                    _canonical_selected,
+                    _loop_prelude_start_ms);
 
                 // Prelude measures must still render before the loop body starts.
                 // Build one canonical prelude pass from active events, then mark it
                 // as non-repeating so loop phase projection does not replicate it.
-                if (is_array(_events) && _loop_runtime_start_ms > 0) {
+                if (array_length(_canonical_loop_rows) <= 0 && is_array(_events) && _loop_runtime_start_ms > 0) {
                     var _prelude_seen = {};
                     for (var _pei = 0; _pei < array_length(_events); _pei++) {
                         var _pev = _events[_pei];
@@ -12622,13 +13458,16 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                         if (_pt >= _loop_runtime_start_ms - 0.001) break;
 
                         var _pm = floor(real(_pev[$ "measure"] ?? -999));
-                        if (_pm <= 0) continue;
+                        if (_pm < 0) continue;
                         var _pp = max(1, floor(real(_pev[$ "part"] ?? 1)));
                         var _pkey = string(_pp) + ":" + string(_pm);
                         if (variable_struct_exists(_prelude_seen, _pkey)) continue;
                         _prelude_seen[$ _pkey] = true;
 
-                        var _pseq = (_pm == 0) ? 0 : (_pm - (_has_pickup_map ? 0 : 1));
+                        var _pseq_key = string(_pp) + ":" + string(_pm);
+                        var _pseq = variable_struct_exists(_canonical_seq_by_measure, _pseq_key)
+                            ? floor(real(_canonical_seq_by_measure[$ _pseq_key]))
+                            : ((_pm == 0) ? 0 : (_pm - (_has_pickup_map ? 0 : 1)));
                         array_push(_measure_starts, {
                             m: _pm,
                             p: _pp,
@@ -12642,6 +13481,31 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                             loop_repeatable: false
                         });
                     }
+
+                    var _pickup_canonical_key = "1:0";
+                    if (!variable_struct_exists(_prelude_seen, _pickup_canonical_key)
+                        && variable_struct_exists(_canonical_start_by_measure, _pickup_canonical_key)) {
+                        var _pickup_canonical_time = real(_canonical_start_by_measure[$ _pickup_canonical_key]);
+                        if (_pickup_canonical_time >= 0 && _pickup_canonical_time < _loop_runtime_start_ms) {
+                            _prelude_seen[$ _pickup_canonical_key] = true;
+                            array_push(_measure_starts, {
+                                m: 0,
+                                p: 1,
+                                b: 1,
+                                t: _pickup_canonical_time,
+                                seq: floor(real(_canonical_seq_by_measure[$ _pickup_canonical_key] ?? 0)),
+                                seg_idx: -1,
+                                seg_title: "",
+                                seg_start_ms: _pickup_canonical_time,
+                                seg_end_ms: _loop_runtime_start_ms,
+                                loop_repeatable: false
+                            });
+                        }
+                    }
+                }
+
+                for (var _canonical_row_emit_index = 0; _canonical_row_emit_index < array_length(_canonical_loop_rows); _canonical_row_emit_index++) {
+                    array_push(_measure_starts, _canonical_loop_rows[_canonical_row_emit_index]);
                 }
 
                 for (var _tsi = 0; _tsi < array_length(_tls); _tsi++) {
@@ -12656,12 +13520,32 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     if (_m_owner < 0) continue;
                     var _p_owner = max(1, floor(real(_segm[$ "part"] ?? 1)));
 
-                    var _seq_owner = -1;
-                    if (_m_owner == 0) {
-                        _seq_owner = 0;
-                    } else if (_m_owner > 0) {
-                        _seq_owner = _m_owner - (_has_pickup_map ? 0 : 1);
+                    // Score-image windows must begin at the canonical structural measure start.
+                    // Timeline segments can begin at the first event inside an internal pickup,
+                    // which shifts the pickup image into the preceding measure on loop passes.
+                    if (variable_struct_exists(global.timeline_state, "structural_measure_starts")
+                        && is_array(global.timeline_state.structural_measure_starts)) {
+                        var _canonical_loop_start = -1;
+                        var _canonical_starts = global.timeline_state.structural_measure_starts;
+                        for (var _canonical_index = 0; _canonical_index < array_length(_canonical_starts); _canonical_index++) {
+                            var _canonical_entry = _canonical_starts[_canonical_index];
+                            if (!is_struct(_canonical_entry)) continue;
+                            if (floor(real(_canonical_entry[$ "m"] ?? -1)) != _m_owner) continue;
+                            if (max(1, floor(real(_canonical_entry[$ "p"] ?? 1))) != _p_owner) continue;
+                            _canonical_loop_start = real(_canonical_entry[$ "t"] ?? -1);
+                            break;
+                        }
+                        if (_canonical_loop_start >= 0) {
+                            var _segment_duration = _te - _ts;
+                            _ts = _canonical_loop_start;
+                            _te = max(_ts + 0.001, _ts + _segment_duration);
+                        }
                     }
+
+                    var _owner_key = string(_p_owner) + ":" + string(_m_owner);
+                    var _seq_owner = variable_struct_exists(_canonical_seq_by_measure, _owner_key)
+                        ? floor(real(_canonical_seq_by_measure[$ _owner_key]))
+                        : ((_m_owner == 0) ? 0 : (_m_owner - (_has_pickup_map ? 0 : 1)));
 
                     array_push(_measure_starts, {
                         m: _m_owner,
@@ -12732,18 +13616,21 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                         var _marker_type = string(_ev[$ "marker_type"] ?? "");
                         var _marker_beat = floor(real(_ev[$ "beat"] ?? 0));
                         var _marker_frac = real(_ev[$ "beat_fraction"] ?? 0);
-                        _is_measure_start = (_marker_type == "bar") || (_marker_type == "beat" && _marker_beat == 1 && abs(_marker_frac) <= 0.001);
+                        if (_marker_type != "countin_beat") {
+                            _is_measure_start = (_marker_type == "bar") || (_marker_type == "beat" && _marker_beat == 1 && abs(_marker_frac) <= 0.001);
+                        }
                     }
-                    if (!_is_measure_start && _allow_note_fallback_single && _etype == "note_on") _is_measure_start = true;
+                    if (!_is_measure_start && _allow_note_fallback_single && _etype == "note_on") {
+                        var _ch = variable_struct_exists(_ev, "channel") ? real(_ev.channel) : 0;
+                        if (!_skip_met || _ch != _met_ch) {
+                            _is_measure_start = true;
+                        }
+                    }
                     if (!_is_measure_start) continue;
 
                     var _et = gv_evt_time_ms(_ev);
                     var _em = variable_struct_exists(_ev, "measure") ? floor(real(_ev.measure)) : -999;
                     if (_em <= 0) continue;
-                    if (_skip_met && _etype == "note_on") {
-                        var _ch = variable_struct_exists(_ev, "channel") ? real(_ev.channel) : 0;
-                        if (_ch == _met_ch) continue;
-                    }
 
                     var _part = variable_struct_exists(_ev, "part") ? floor(real(_ev.part)) : 1;
                     var _beat = variable_struct_exists(_ev, "beat") ? floor(real(_ev.beat)) : 0;
@@ -12788,58 +13675,49 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 _fallback_measure_ms = max(1, _seg_end_ms - _seg_start_ms);
             }
 
-            var _structural_durations = (!_set_mode && variable_global_exists("score_snippet_durations")
-                && is_array(global.score_snippet_durations)) ? global.score_snippet_durations : [];
+            var _structural_bars = [];
+            if (_set_mode) {
+                var _draw_cache = global.score_segments_sprites[_seg_idx];
+                if (is_struct(_draw_cache)) _structural_bars = _draw_cache[$ "bars"] ?? [];
+            } else if (variable_global_exists("score_structure_bars")) {
+                _structural_bars = global.score_structure_bars;
+            }
+            _structural_bars = gv_score_structural_bars(_structural_bars);
+            var _structural_durations = gv_score_bars_duration_array(_structural_bars);
             var _structural_duration_count = array_length(_structural_durations);
-            var _target_map_count = (!_set_mode && is_array(global.score_playback_map))
-                ? array_length(global.score_playback_map)
-                : 0;
 
-            // Single-tune authoritative path: when exported image durations exist and line up with
-            // playback_to_image, build measure starts directly from score structure rather than
-            // event-marker timing. This removes split-bar ambiguity entirely.
-            if (!_set_mode && !_single_tune_loop_runtime && _structural_duration_count > 0 && _nm > 0) {
-                var _selected_playable_measure_count_draw = gv_count_selected_channel_score_measures(_events);
-                var _units_per_measure = variable_global_exists("score_units_per_measure")
-                    ? real(global.score_units_per_measure)
-                    : 0;
-                // Compute ms_per_unit from the marker-derived starts to preserve playback calibration.
-                var _marker_measure_ms = max(1, real(variable_struct_get(_measure_starts[0], "t")));
-                if (_nm >= 2) {
-                    _marker_measure_ms = max(1,
-                        real(variable_struct_get(_measure_starts[1], "t"))
-                        - real(variable_struct_get(_measure_starts[0], "t")));
+            // Set segments retain duration-based projection; single tunes use actual run marker times.
+            if (_set_mode && _structural_duration_count > 0 && _nm > 0) {
+                if (_nm > _structural_duration_count) {
+                    var _structural_first_index = _nm - _structural_duration_count;
+                    var _structural_event_starts = [];
+                    for (var _structural_event_i = _structural_first_index; _structural_event_i < _nm; _structural_event_i++) {
+                        array_push(_structural_event_starts, _measure_starts[_structural_event_i]);
+                    }
+                    _measure_starts = _structural_event_starts;
+                    _nm = array_length(_measure_starts);
                 }
+                var _units_per_measure = _set_mode
+                    ? _seg_units_per_measure
+                    : (variable_global_exists("score_units_per_measure")
+                        ? real(global.score_units_per_measure) : 0);
+                // Compute ms_per_unit from the marker-derived starts to preserve playback calibration.
+                var _marker_measure_ms = (_nm >= 2)
+                    ? max(1, real(variable_struct_get(_measure_starts[1], "t")) - real(variable_struct_get(_measure_starts[0], "t")))
+                    : ((variable_global_exists("timeline_state") && is_struct(global.timeline_state) && variable_struct_exists(global.timeline_state, "measure_ms"))
+                        ? max(1, real(global.timeline_state.measure_ms))
+                        : 2000);
                 var _ms_per_unit = _units_per_measure > 0 ? (_marker_measure_ms / _units_per_measure) : 1;
                 
-                // Check if first snippet is a pickup: flag comes from the exported JSON.
-                var _first_is_pickup = (variable_global_exists("score_has_pickup") ? global.score_has_pickup : false);
                 var _structural_cap_count = _structural_duration_count;
-                if (_selected_playable_measure_count_draw > 0) {
-                    var _cap_with_pickup_draw = _selected_playable_measure_count_draw + (_first_is_pickup ? 1 : 0);
-                    _structural_cap_count = min(_structural_duration_count, _cap_with_pickup_draw);
-                }
                 
                 var _structural_measure_starts = [];
                 var _observed_first_measure_raw = floor(real(variable_struct_get(_measure_starts[0], "m")));
                 var _observed_first_measure = _observed_first_measure_raw;
                 if (_observed_first_measure < 1) _observed_first_measure = 1;
                 var _structural_t = real(variable_struct_get(_measure_starts[0], "t"));
-                var _missing_lead_count = _observed_first_measure - 1;
-                if (_missing_lead_count > 0) {
-                    var _lead_back_ms = 0;
-                    var _lead_limit = min(_missing_lead_count, _structural_cap_count);
-                    for (var _lead_i = 0; _lead_i < _lead_limit; _lead_i++) {
-                        _lead_back_ms += max(1, real(_structural_durations[_lead_i]) * _ms_per_unit);
-                    }
-                    _structural_t -= _lead_back_ms;
-                }
-                // If marker-derived starts begin at measure 1, but snippet 0 is an opening
-                // pickup, shift the structural timeline back by exactly the pickup duration.
-                // This keeps score images and beat markers phase-aligned in single-tune mode.
-                if (_first_is_pickup && _observed_first_measure_raw >= 1) {
-                    _structural_t -= max(1, real(_structural_durations[0]) * _ms_per_unit);
-                }
+                // Leading event rows are not structural bars. Pickup time is merged into
+                // the final lead-in boundary by the one-time alignment pass above.
                 // Measure numbering should start at 1 for the first full bar.
                 // If snippet 0 is a pickup, it is explicitly assigned measure 0
                 // and does not consume a measure number.
@@ -12847,14 +13725,7 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 
                 for (var _sd_i = 0; _sd_i < _structural_cap_count; _sd_i++) {
                     var _duration_units = real(_structural_durations[_sd_i]);
-                    // Only snippet 0 can represent an opening pickup; later short snippets are real measures.
-                    var _is_pickup_snippet = (_sd_i == 0)
-                        && (_units_per_measure > 0)
-                        && (_duration_units < (_units_per_measure - 0.02));
                     var _structural_m = _next_measure_num;
-                    if (_is_pickup_snippet) {
-                        _structural_m = (_sd_i <= 0) ? 0 : max(1, _next_measure_num - 1);
-                    }
                     
                     array_push(_structural_measure_starts, {
                         m: _structural_m,
@@ -12871,10 +13742,7 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     var _duration_ms = max(1, _duration_units * _ms_per_unit);
                     _structural_t += _duration_ms;
                     
-                    // Only full measures advance display numbering.
-                    if (!_is_pickup_snippet) {
-                        _next_measure_num++;
-                    }
+                    _next_measure_num++;
                 }
 
                 _measure_starts = _structural_measure_starts;
@@ -12887,77 +13755,64 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 
                 // Store structural measure starts globally so measure navigator uses correct numbering
                 global.timeline_state.structural_measure_starts = _measure_starts;
+            } else if (!_set_mode && !_single_tune_loop_runtime && _nm > 0) {
+                if (_structural_duration_count > 0 && _nm > _structural_duration_count) {
+                    var _single_first_index = _nm - _structural_duration_count;
+                    var _single_event_starts = [];
+                    for (var _single_event_i = _single_first_index; _single_event_i < _nm; _single_event_i++) {
+                        array_push(_single_event_starts, _measure_starts[_single_event_i]);
+                    }
+                    _measure_starts = _single_event_starts;
+                    _nm = array_length(_measure_starts);
+                }
+                for (var _single_seq = 0; _single_seq < _nm; _single_seq++) {
+                    variable_struct_set(_measure_starts[_single_seq], "seq", _single_seq);
+                }
+                _measure_starts = gv_build_canonical_score_spans(_measure_starts);
+                _nm = array_length(_measure_starts);
+                if (_nm >= 2) {
+                    _fallback_measure_ms = max(1,
+                        real(variable_struct_get(_measure_starts[_nm - 1], "t"))
+                        - real(variable_struct_get(_measure_starts[_nm - 2], "t")));
+                }
+                global.timeline_state.structural_measure_starts = _measure_starts;
+            } else if (!_single_tune_loop_runtime && _nm > 0) {
+                global.timeline_state.structural_measure_starts = _measure_starts;
             } else if (!_single_tune_loop_runtime) {
                 // Keep pre-loop structural starts during loop runtime so score-image
                 // lookup can reuse canonical measure->seq identity across repeats.
                 global.timeline_state.structural_measure_starts = [];
             }
 
-            // Single-tune alignment: score snippets define authoritative playback measure count.
-            // Reconcile marker-derived starts to that count deterministically so image indexing
-            // cannot drift at split-bar seams.
-            if (!_single_tune_loop_runtime && _structural_duration_count <= 0 && _target_map_count > 0 && _nm > 0) {
-                // Too many starts: prefer collapsing split-bar seams (consecutive starts with the
-                // same musical measure number m), falling back to shortest-gap if none found.
-                while (_nm > _target_map_count) {
-                    var _drop_idx = -1;
-                    // First pass: find a same-m pair (split-bar seam).
-                    for (var _gi = 1; _gi < _nm; _gi++) {
-                        var _m_prev = floor(real(variable_struct_get(_measure_starts[_gi - 1], "m")));
-                        var _m_cur  = floor(real(variable_struct_get(_measure_starts[_gi],     "m")));
-                        if (_m_cur == _m_prev) {
-                            _drop_idx = _gi;
-                            break;
-                        }
-                    }
-                    // Fallback: shortest-gap if no same-m pair exists.
-                    if (_drop_idx < 0) {
-                    var _min_gap = 1000000000;
-                    for (var _gi = 1; _gi < _nm; _gi++) {
-                        var _gap = real(variable_struct_get(_measure_starts[_gi], "t"))
-                            - real(variable_struct_get(_measure_starts[_gi - 1], "t"));
-                        if (_gap < _min_gap) {
-                            _min_gap = _gap;
-                            _drop_idx = _gi;
-                        }
-                    }
-                    }
-
-                    if (_drop_idx < 0) break;
-
-                    var _compact = [];
-                    for (var _ki = 0; _ki < _nm; _ki++) {
-                        if (_ki == _drop_idx) continue;
-                        array_push(_compact, _measure_starts[_ki]);
-                    }
-                    _measure_starts = _compact;
-                    _nm = array_length(_measure_starts);
-                }
-
-                // Too few starts: extend from the last known start using fallback measure duration.
-                while (_nm < _target_map_count) {
-                    var _last = _measure_starts[_nm - 1];
-                    var _last_t = real(variable_struct_get(_last, "t"));
-                    var _last_m = floor(real(variable_struct_get(_last, "m")));
-                    array_push(_measure_starts, {
-                        m: _last_m + 1,
-                        p: floor(real(variable_struct_get(_last, "p"))),
-                        b: 1,
-                        t: _last_t + _fallback_measure_ms,
-                        seq: _nm,
-                        seg_idx: floor(real(variable_struct_get(_last, "seg_idx"))),
-                        seg_title: string(variable_struct_get(_last, "seg_title")),
-                        seg_start_ms: real(variable_struct_get(_last, "seg_start_ms")),
-                        seg_end_ms: real(variable_struct_get(_last, "seg_end_ms"))
-                    });
-                    _nm = array_length(_measure_starts);
-                }
-
-                // Keep seq contiguous and authoritative for playback_to_image lookup.
-                for (var _ri = 0; _ri < _nm; _ri++) {
-                    variable_struct_set(_measure_starts[_ri], "seq", _ri);
-                }
             }
+
+            var _written_span_geometry_ready = false;
+            var _written_geometry_fallback_reason = "";
+            if (!_set_mode && !_single_tune_loop_runtime && _nm > 0) {
+                _written_span_geometry_ready = variable_struct_exists(_measure_starts[0], "written_span_index");
+                if (!_written_span_geometry_ready && _score_plan_cache_hit) {
+                    _written_geometry_fallback_reason = string(
+                        global.timeline_state.score_render_plan[$ "geometry_fallback_reason"] ?? "");
+                } else if (!_written_span_geometry_ready) {
+                    var _fallback_bars = variable_global_exists("score_structure_bars")
+                        && is_array(global.score_structure_bars)
+                        ? global.score_structure_bars : [];
+                    var _fallback_map = variable_global_exists("score_playback_map")
+                        && is_array(global.score_playback_map)
+                        ? global.score_playback_map : [];
+                    var _fallback_span_plan = gv_score_plan_build_written_span_items(
+                        _events, _fallback_bars, _fallback_map);
+                    if (_fallback_span_plan[$ "ok"]) {
+                        _measure_starts = _fallback_span_plan[$ "items"];
+                        _nm = array_length(_measure_starts);
+                        _written_geometry_signature = string(_fallback_span_plan[$ "geometry_signature"] ?? "");
+                        _written_span_geometry_ready = _nm > 0;
+                    } else {
+                        _written_geometry_fallback_reason = string(_fallback_span_plan[$ "reason"] ?? "unknown");
+                        show_debug_message("[SCORE_PLAN] Event rebuild could not preserve written-span geometry: "
+                            + _written_geometry_fallback_reason);
+                    }
+                }
             }
 
             if (!_score_layout_cache_hit && !_set_mode && !_single_tune_loop_runtime && _nm > 0) {
@@ -12974,24 +13829,30 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
             // Persist precomputed plan for subsequent frames.
             if (!_score_plan_cache_hit && _nm > 0) {
                 global.timeline_state.score_render_plan = {
-                    version: 1,
+                    version: 2,
+                    written_geometry_version: _written_span_geometry_ready ? 3 : 0,
+                    geometry_signature: _written_geometry_signature,
+                    geometry_fallback_reason: _written_geometry_fallback_reason,
                     valid: true,
                     status: "ready",
                     reason: "draw_rebuild",
                     mode: _set_mode ? "set" : "tune",
                     built_for_loop: _single_tune_loop_runtime,
-                    target_tune_channel: _score_target_tune_channel,
+                    score_channel: _score_channel,
                     selected_channel_measure_count: (!_set_mode && !_single_tune_loop_runtime)
                         ? gv_count_selected_channel_score_measures(_events)
                         : -1,
                     source_event_count: is_array(_events) ? array_length(_events) : 0,
+                    bar_count: _current_bar_count,
                     built_at_ms: timing_get_engine_now_ms(),
                     fallback_measure_ms: _fallback_measure_ms,
                     seg_raw_measure_counts: _seg_raw_measure_counts,
                     items: _measure_starts
                 };
-                global.timeline_state.score_render_plan_needs_rebuild = false;
-                global.timeline_state.score_render_plan_pending_reason = "";
+                global.timeline_state.score_render_plan_needs_rebuild = !_set_mode
+                    && !_single_tune_loop_runtime && !_written_span_geometry_ready;
+                global.timeline_state.score_render_plan_pending_reason = global.timeline_state.score_render_plan_needs_rebuild
+                    ? "written_span_geometry_unavailable" : "";
                 _score_plan_stats.builds += 1;
                 _score_plan_stats.last_reason = "draw_rebuild";
             }
@@ -13147,7 +14008,74 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
             }
             var _score_phase_loop_t0_us = _score_phase_sample_this_frame ? get_timer() : 0;
 
-            // Draw each measure whose time range overlaps the visible window
+            // With live zoom locked, the normal single-tune 1:2 window has one uniform
+            // timeline scale. Cache viewport-space geometry once; live draw only translates it.
+            var _score_view_ms = max(1, _ms_behind + _ms_ahead);
+            var _score_uniform_ratio = _ms_behind / _score_view_ms;
+            var _written_span_draw_mode = !_set_mode
+                && !_single_tune_loop_runtime
+                && _nm > 0
+                && variable_struct_exists(_measure_starts[0], "written_span_index");
+            var _written_now_units = -1;
+            var _written_px_per_unit = 0;
+            if (_written_span_draw_mode) {
+                _written_now_units = gv_score_plan_time_to_unit(_measure_starts, _playhead);
+                var _written_start_units = gv_score_plan_time_to_unit(_measure_starts, _visible_start_ms);
+                var _written_end_units = gv_score_plan_time_to_unit(_measure_starts, _visible_end_ms);
+                var _written_view_units = _written_end_units - _written_start_units;
+                if (_written_now_units >= 0 && _written_view_units > 0) {
+                    _written_px_per_unit = (x2 - x1) / _written_view_units;
+                } else {
+                    _written_span_draw_mode = false;
+                }
+            }
+            var _score_use_precomputed_view = !_set_mode
+                && !_single_tune_loop_runtime
+                && !_written_span_draw_mode
+                && abs(now_ratio - _score_uniform_ratio) <= 0.0001;
+            var _score_scroll_x = 0;
+            if (_score_use_precomputed_view) {
+                var _score_px_per_ms = (x2 - x1) / _score_view_ms;
+                var _score_view_key = string_format(x1, 0, 3)
+                    + "|" + string_format(x2, 0, 3)
+                    + "|" + string_format(staff_y1, 0, 3)
+                    + "|" + string_format(staff_h, 0, 3)
+                    + "|" + string_format(_score_px_per_ms, 0, 8);
+                var _score_cached_view_key = (_nm > 0)
+                    ? string(_measure_starts[0][$ "precomputed_view_key"] ?? "")
+                    : "";
+                if (_score_cached_view_key != _score_view_key) {
+                    for (var _pre_i = 0; _pre_i < _nm; _pre_i++) {
+                        var _pre_ms = _measure_starts[_pre_i];
+                        if (!variable_struct_exists(_pre_ms, "precomputed_sprite")) continue;
+                        var _pre_t_start = real(_pre_ms[$ "t"] ?? 0);
+                        var _pre_t_end = (_pre_i + 1 < _nm)
+                            ? real(_measure_starts[_pre_i + 1][$ "t"] ?? _pre_t_start)
+                            : _pre_t_start + _fallback_measure_ms;
+                        var _pre_sprite_w = max(1, real(_pre_ms[$ "precomputed_sprite_w"] ?? 1));
+                        var _pre_sprite_h = max(1, real(_pre_ms[$ "precomputed_sprite_h"] ?? 1));
+                        var _pre_scale = max(1, _pre_t_end - _pre_t_start) * _score_px_per_ms / _pre_sprite_w;
+                        var _pre_draw_x = x1 + (_pre_t_start * _score_px_per_ms);
+                        var _pre_anchor_ratios = _pre_ms[$ "precomputed_beat_anchor_ratios"] ?? [];
+                        var _pre_anchor_timeline_px = array_create(array_length(_pre_anchor_ratios), undefined);
+                        for (var _pre_ai = 0; _pre_ai < array_length(_pre_anchor_ratios); _pre_ai++) {
+                            var _pre_anchor_ratio = _pre_anchor_ratios[_pre_ai];
+                            if (is_real(_pre_anchor_ratio)) {
+                                _pre_anchor_timeline_px[_pre_ai] = _pre_draw_x
+                                    + (real(_pre_anchor_ratio) * _pre_sprite_w * _pre_scale);
+                            }
+                        }
+                        _pre_ms[$ "precomputed_view_key"] = _score_view_key;
+                        _pre_ms[$ "precomputed_draw_x"] = _pre_draw_x;
+                        _pre_ms[$ "precomputed_scale"] = _pre_scale;
+                        _pre_ms[$ "precomputed_scale_y"] = staff_h / _pre_sprite_h;
+                        _pre_ms[$ "precomputed_beat_anchor_timeline_px"] = _pre_anchor_timeline_px;
+                    }
+                }
+                _score_scroll_x = now_x - x1 - (_playhead * _score_px_per_ms);
+            }
+
+            // Draw each score row whose playback time range overlaps the visible window
             for (var _mi = 0; _mi < _nm; _mi++) {
                 var _ms = _measure_starts[_mi];
                 var _t_start = _ms.t;
@@ -13159,6 +14087,10 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     // Cap to content_end_ms (not end_ms) so images don't stretch into the hold window
                     _t_end = min(_t_end, _ms_seg_content_end);
                 }
+                if (!_use_loop_projection) {
+                    if (_t_end < _visible_start_ms) continue;
+                    if (_t_start > _visible_end_ms) break;
+                }
                 var _spr_idx = _ms.seq;
                 var _spr = undefined;
                 var _meta = undefined;
@@ -13166,9 +14098,19 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 var _override_bundle = undefined;
                 var _override_local_seq = -1;
 
+                var _has_precomputed_sprite = !_set_mode
+                    && !_single_tune_loop_runtime
+                    && variable_struct_exists(_ms, "precomputed_sprite")
+                    && sprite_exists(_ms[$ "precomputed_sprite"]);
+                if (_has_precomputed_sprite) {
+                    _spr = _ms[$ "precomputed_sprite"];
+                    _spr_idx = floor(real(_ms[$ "precomputed_sprite_idx"]));
+                    _meta = _ms[$ "precomputed_meta"];
+                    _effective_spr_count = 1;
+                } else {
                 var _base_sprites = global.score_lane_sprites;
-                var _base_pbmap = global.score_playback_map;
                 var _base_meta = variable_global_exists("score_lane_meta") ? global.score_lane_meta : [];
+                var _base_bars = variable_global_exists("score_structure_bars") ? global.score_structure_bars : [];
                 if (_set_mode) {
                     var _ms_seg_idx = floor(real(_ms[$ "seg_idx"] ?? -1));
                     var _seg_cache = variable_global_exists("score_segments_sprites") ? global.score_segments_sprites : [];
@@ -13176,8 +14118,8 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                         var _cache_entry = _seg_cache[_ms_seg_idx];
                         if (is_struct(_cache_entry)) {
                             _base_sprites = _cache_entry[$ "sprites"] ?? [];
-                            _base_pbmap = _cache_entry[$ "pbmap"] ?? [];
                             _base_meta = _cache_entry[$ "meta"] ?? [];
+                            _base_bars = _cache_entry[$ "bars"] ?? [];
                         }
                     }
                 }
@@ -13231,123 +14173,31 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     _spr = _override_sprites[_spr_idx];
                     _meta = (_spr_idx < array_length(_override_meta)) ? _override_meta[_spr_idx] : undefined;
                 } else {
-                    var _score_sprite_source = "raw";
-                    // Priority 1: explicit playback_to_image mapping (new pipeline).
-                    // In loop runtime, key by canonical measure identity first so repeated
-                    // passes reuse the same score image index as non-loop playback.
-                    var _pbmap_len = is_array(_base_pbmap) ? array_length(_base_pbmap) : 0;
-                    var _has_pickup_for_lookup = variable_global_exists("score_has_pickup")
-                        && bool(global.score_has_pickup);
-                    var _measure_for_lookup = floor(real(_ms[$ "m"] ?? -1));
-                    if (_single_tune_loop_runtime) {
-                        if (variable_struct_exists(_ms, "musical_measure_for_lookup")) {
-                            _measure_for_lookup = floor(real(_ms[$ "musical_measure_for_lookup"] ?? _measure_for_lookup));
-                        } else {
-                            _measure_for_lookup = gv_tune_structure_model_resolve_musical_measure_at_time(_t_start, _measure_for_lookup);
-                            variable_struct_set(_ms, "musical_measure_for_lookup", _measure_for_lookup);
-                        }
-                        // In loop mode, pickup rows are render-only metadata and should not
-                        // consume a score image slot.
-                        if (_measure_for_lookup <= 0) continue;
-                    }
-                    var _canonical_seq_from_measure = -1;
-                    if (_single_tune_loop_runtime) {
-                        if (variable_struct_exists(_ms, "canonical_seq_for_lookup")) {
-                            _canonical_seq_from_measure = floor(real(_ms[$ "canonical_seq_for_lookup"] ?? -1));
-                        } else {
-                            var _canon_key = string(_measure_for_lookup);
-                            if (variable_struct_exists(_canonical_seq_by_measure, _canon_key)) {
-                                _canonical_seq_from_measure = floor(real(_canonical_seq_by_measure[$ _canon_key]));
-                            }
-                            variable_struct_set(_ms, "canonical_seq_for_lookup", _canonical_seq_from_measure);
-                        }
-                    }
-                    if (_measure_for_lookup == 0) {
-                        _canonical_seq_from_measure = 0;
-                    } else if (_canonical_seq_from_measure < 0 && _measure_for_lookup > 0) {
-                        _canonical_seq_from_measure = _measure_for_lookup - (_has_pickup_for_lookup ? 0 : 1);
-                    }
-                    var _primary_lookup_seq = _single_tune_loop_runtime
-                        ? _canonical_seq_from_measure
-                        : floor(real(_ms[$ "seq"] ?? -1));
-                    if (_pbmap_len > 0) {
-                        var _pb_lookup_seq = -1;
-                        var _pb_candidate0 = floor(real(_primary_lookup_seq));
-                        var _pb_candidate1 = floor(real(_canonical_seq_from_measure));
-                        var _pb_candidate2 = floor(real(_ms[$ "seq"] ?? -1));
-                        var _pb_candidate3 = _measure_for_lookup - 1;
-                        if (_pb_candidate0 >= 0 && _pb_candidate0 < _pbmap_len) {
-                            _pb_lookup_seq = _pb_candidate0;
-                            _score_sprite_source = "pbmap_primary";
-                        } else if (_pb_candidate1 >= 0 && _pb_candidate1 < _pbmap_len) {
-                            _pb_lookup_seq = _pb_candidate1;
-                            _score_sprite_source = "pbmap_measure_primary";
-                        } else if (_pb_candidate2 >= 0 && _pb_candidate2 < _pbmap_len) {
-                            _pb_lookup_seq = _pb_candidate2;
-                            _score_sprite_source = "pbmap_seq";
-                        } else if (_pb_candidate3 >= 0 && _pb_candidate3 < _pbmap_len) {
-                            _pb_lookup_seq = _pb_candidate3;
-                            _score_sprite_source = "pbmap_measure";
-                        }
-                        _spr_idx = (_pb_lookup_seq >= 0 && _pb_lookup_seq < _pbmap_len)
-                            ? _base_pbmap[_pb_lookup_seq]
-                            : _primary_lookup_seq;
-                        if (_pb_lookup_seq < 0 || _pb_lookup_seq >= _pbmap_len) _score_sprite_source = "pbmap_raw";
-                    } else {
-                        // Priority 2: legacy measure_map (maps expanded full-measure seq to physical image index).
-                        var _map_len = (variable_global_exists("score_measure_map")) ? array_length(global.score_measure_map) : 0;
-                        if (_map_len > 0) {
-                            var _has_pickup_start = _single_tune_loop_runtime
-                                ? _has_pickup_for_lookup
-                                : ((_nm > 0) && (_measure_starts[0].m == 0));
-                            if (_measure_for_lookup == 0) {
-                                // If map length == sprite count, image 0 already serves measure 1 (with pickup included).
-                                // In that case, skip drawing synthetic measure 0 to avoid drawing the same image twice.
-                                if (_effective_spr_count > _map_len) {
-                                    _spr_idx = 0;
-                                    _score_sprite_source = "map_pickup";
-                                } else {
-                                    continue;
-                                }
-                            } else {
-                                var _map_candidate0 = floor(real(_primary_lookup_seq));
-                                var _map_candidate1 = floor(real(_canonical_seq_from_measure));
-                                var _map_candidate2 = floor(real(_ms[$ "seq"] ?? -1)) - (_has_pickup_start ? 1 : 0);
-                                var _map_candidate3 = _measure_for_lookup - 1;
-                                var _map_key = -1;
-                                if (_map_candidate0 >= 0 && _map_candidate0 < _map_len) {
-                                    _map_key = _map_candidate0;
-                                    _score_sprite_source = "map_primary";
-                                } else if (_map_candidate1 >= 0 && _map_candidate1 < _map_len) {
-                                    _map_key = _map_candidate1;
-                                    _score_sprite_source = "map_measure_primary";
-                                } else if (_map_candidate2 >= 0 && _map_candidate2 < _map_len) {
-                                    _map_key = _map_candidate2;
-                                    _score_sprite_source = "map_seq";
-                                } else if (_map_candidate3 >= 0 && _map_candidate3 < _map_len) {
-                                    _map_key = _map_candidate3;
-                                    _score_sprite_source = "map_measure";
-                                }
-                                _spr_idx = (_map_key >= 0 && _map_key < _map_len) ? global.score_measure_map[_map_key] : (_spr_idx);
-                                if (_map_key < 0 || _map_key >= _map_len) _score_sprite_source = "raw";
-                            }
-                        }
-                        // Priority 3 (fallback): raw seq — works for tunes with no repeats
-                        // where playback order matches physical image order.
+                    // Written-span plan records carry the image selected for their playback seq.
+                    // Other modes retain the legacy playback-row map lookup.
+                    var _score_sprite_source = "compiled_bars";
+                    var _spr_idx = floor(real(_ms[$ "seq"] ?? -1));
+                    if (!_set_mode
+                        && !_single_tune_loop_runtime
+                        && variable_struct_exists(_ms, "written_span_index")) {
+                        _spr_idx = floor(real(_ms[$ "score_image_index"] ?? -1));
+                        _score_sprite_source = "written_span_image";
+                    } else if (!_set_mode
+                        && variable_global_exists("score_playback_map")
+                        && is_array(global.score_playback_map)
+                        && _spr_idx >= 0 && _spr_idx < array_length(global.score_playback_map)) {
+                        _spr_idx = floor(real(global.score_playback_map[_spr_idx]));
+                        _score_sprite_source = "playback_to_image";
                     }
                     if (_spr_idx < 0 || _spr_idx >= _effective_spr_count) continue;
                     _meta = (is_array(_base_meta) && _spr_idx < array_length(_base_meta)) ? _base_meta[_spr_idx] : undefined;
                     _spr = _base_sprites[_spr_idx];
                 }
+                }
 
                 var _row_repeatable = !variable_struct_exists(_ms, "loop_repeatable") || bool(_ms[$ "loop_repeatable"]);
                 var _k_start = (_use_loop_projection && _row_repeatable) ? _proj_min_k : 0;
                 var _k_end = (_use_loop_projection && _row_repeatable) ? _proj_max_k : 0;
-
-                if (!_use_loop_projection) {
-                    if (_t_end < _visible_start_ms) continue;
-                    if (_t_start > _visible_end_ms) break;
-                }
 
                 for (var _k = _k_start; _k <= _k_end; _k++) {
                     var _draw_t_start = _t_start + (_k * _loop_cycle_cached);
@@ -13390,8 +14240,24 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     }
                     var _score_phase_draw_t0_us = _score_phase_sample_this_frame ? get_timer() : 0;
 
-                    var _px1 = gv_time_to_x(_draw_t_start, _playhead, x1, x2, now_ratio, _ms_behind, _ms_ahead);
-                    var _px2 = gv_time_to_x(_draw_t_end,   _playhead, x1, x2, now_ratio, _ms_behind, _ms_ahead);
+                    var _has_precomputed_view = _score_use_precomputed_view
+                        && _has_precomputed_sprite
+                        && string(_ms[$ "precomputed_view_key"] ?? "") != "";
+                    var _px1;
+                    var _px2;
+                    if (_written_span_draw_mode) {
+                        var _span_start_units = real(_ms[$ "written_start_units"] ?? 0);
+                        var _span_end_units = real(_ms[$ "written_end_units"] ?? _span_start_units);
+                        _px1 = now_x + ((_span_start_units - _written_now_units) * _written_px_per_unit);
+                        _px2 = now_x + ((_span_end_units - _written_now_units) * _written_px_per_unit);
+                    } else {
+                        _px1 = _has_precomputed_view
+                            ? real(_ms[$ "precomputed_draw_x"]) + _score_scroll_x
+                            : gv_time_to_x(_draw_t_start, _playhead, x1, x2, now_ratio, _ms_behind, _ms_ahead);
+                        _px2 = _has_precomputed_view
+                            ? _px1 + (real(_ms[$ "precomputed_sprite_w"]) * real(_ms[$ "precomputed_scale"]))
+                            : gv_time_to_x(_draw_t_end, _playhead, x1, x2, now_ratio, _ms_behind, _ms_ahead);
+                    }
                     var _img_w = max(1, _px2 - _px1);
                     var _snap_score_pixels = variable_struct_exists(cfg, "score_lane_snap_pixels")
                         ? bool(variable_struct_get(cfg, "score_lane_snap_pixels"))
@@ -13399,26 +14265,15 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
 
                     if (!sprite_exists(_spr)) continue;
 
-                    var _spr_w  = sprite_get_width(_spr);
-                    var _spr_h  = sprite_get_height(_spr);
-                    var _content_left = 0;
-                    var _content_right = _spr_w;
-                    if (is_struct(_meta)) {
-                        if (variable_struct_exists(_meta, "content_left_px")) {
-                            var _meta_content_left = variable_struct_get(_meta, "content_left_px");
-                            if (is_real(_meta_content_left)) {
-                                _content_left = clamp(real(_meta_content_left), 0, _spr_w - 1);
-                            }
-                        }
-                        if (variable_struct_exists(_meta, "content_right_px")) {
-                            var _meta_content_right = variable_struct_get(_meta, "content_right_px");
-                            if (is_real(_meta_content_right)) {
-                                _content_right = clamp(real(_meta_content_right), _content_left + 1, _spr_w);
-                            }
-                        }
-                    }
-                    var _content_w = max(1, _content_right - _content_left);
-                    var _scale_x = _img_w / _content_w;
+                    var _spr_w  = _has_precomputed_sprite
+                        ? real(_ms[$ "precomputed_sprite_w"])
+                        : sprite_get_width(_spr);
+                    var _spr_h  = _has_precomputed_sprite
+                        ? real(_ms[$ "precomputed_sprite_h"])
+                        : sprite_get_height(_spr);
+                    var _scale_x = _has_precomputed_view
+                        ? real(_ms[$ "precomputed_scale"])
+                        : _img_w / max(1, _spr_w);
 
                     var _draw_x1 = _px1;
 
@@ -13433,18 +14288,24 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
 
                     // Scale to the full score-lane drawable height. Using staff-only anchors
                     // stretches symbols vertically when the lane is taller than the 5-line staff.
-                    var _scale_y    = staff_h / _spr_h;
+                    var _scale_y    = _has_precomputed_view
+                        ? real(_ms[$ "precomputed_scale_y"])
+                        : staff_h / _spr_h;
                     var _y_offset   = staff_y1;
-                    var _part_x  = _content_left + ((_cx1 - _draw_x1) / _scale_x);
-                    var _part_w  = (_cx2 - _cx1) / _scale_x;
-                    if (abs(_part_x - _content_left) <= 0.001) _part_x = _content_left;
-                    var _part_right = _part_x + _part_w;
-                    if (abs(_part_right - _content_right) <= 0.001) {
-                        _part_w = max(0, _content_right - _part_x);
-                    }
 
                     draw_set_alpha(1);
-                    draw_sprite_part_ext(_spr, 0, _part_x, 0, _part_w, _spr_h, _cx1, _y_offset, _scale_x, _scale_y, c_white, 1);
+                    if (_has_precomputed_view) {
+                        draw_sprite_ext(_spr, 0, _draw_x1, _y_offset, _scale_x, _scale_y, 0, c_white, 1);
+                    } else {
+                        var _part_x  = (_cx1 - _draw_x1) / _scale_x;
+                        var _part_w  = (_cx2 - _cx1) / _scale_x;
+                        if (abs(_part_x) <= 0.001) _part_x = 0;
+                        var _part_right = _part_x + _part_w;
+                        if (abs(_part_right - _spr_w) <= 0.001) {
+                            _part_w = max(0, _spr_w - _part_x);
+                        }
+                        draw_sprite_part_ext(_spr, 0, _part_x, 0, _part_w, _spr_h, _cx1, _y_offset, _scale_x, _scale_y, c_white, 1);
+                    }
 
                     if (_score_debug_show_labels) {
                         var _label_m = floor(real(_ms[$ "m"] ?? -1));
@@ -13475,7 +14336,11 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     if (_anchors_enabled && is_struct(_meta)
                         && variable_struct_exists(_meta, "beat_anchors")
                         && is_array(_meta.beat_anchors)) {
-                        var _anchors = _meta.beat_anchors;
+                        var _anchors = _has_precomputed_view
+                            ? (_ms[$ "precomputed_beat_anchor_timeline_px"] ?? [])
+                            : (_has_precomputed_sprite
+                                ? (_ms[$ "precomputed_beat_anchor_ratios"] ?? [])
+                                : _meta.beat_anchors);
                         var _guide_color = variable_struct_exists(global.timeline_cfg, "score_lane_anchor_guide_color")
                             ? global.timeline_cfg.score_lane_anchor_guide_color
                             : make_color_rgb(246, 210, 94);
@@ -13494,7 +14359,11 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                             if (is_string(_anchor_x) && string_lower(string(_anchor_x)) == "null") continue;
                             if (!is_real(_anchor_x)) continue;
 
-                            var _anchor_screen_x = _draw_x1 + ((real(_anchor_x) - _content_left) * _scale_x);
+                            var _anchor_screen_x = _has_precomputed_view
+                                ? real(_anchor_x) + _score_scroll_x
+                                : (_has_precomputed_sprite
+                                    ? _draw_x1 + (real(_anchor_x) * _img_w)
+                                    : _draw_x1 + (real(_anchor_x) * _scale_x));
                             if (_anchor_screen_x < _cx1 || _anchor_screen_x > _cx2) continue;
 
                             draw_line_width(_anchor_screen_x, staff_y1, _anchor_screen_x, staff_y2, _guide_width);
@@ -13554,8 +14423,7 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                     _score_log += " loop_cycle=" + string(floor(_loop_cycle_cached));
                 }
                 _score_log += " sprites=" + string(_spr_count);
-                _score_log += " map=" + string((variable_global_exists("score_measure_map")) ? array_length(global.score_measure_map) : 0);
-                _score_log += " pbmap=" + string((variable_global_exists("score_playback_map")) ? array_length(global.score_playback_map) : 0);
+                _score_log += " bars=" + string((variable_global_exists("score_structure_bars")) ? array_length(global.score_structure_bars) : 0);
                 if (_seg_start_ms >= 0) _score_log += " seg_ms=" + string(floor(_seg_start_ms)) + "-" + string(floor(_seg_end_ms));
                 if (_score_probe_warn_text != "") {
                     _score_log += " WARN=" + _score_probe_warn_text;
@@ -13566,7 +14434,10 @@ function gv_draw_timeline_canvas_overlay(_x1, _y1, _x2, _y2) {
                 if (_score_log != _score_debug_last_line || (current_time - _score_debug_last_ms) >= 1000) {
                     show_debug_message(_score_log);
 
-                    if (_score_debug_file_enabled) {
+                    if (_score_debug_file_enabled
+                        && (!variable_global_exists("tune_scheduler_active")
+                            || !bool(global.tune_scheduler_active)
+                            || diag_file_logging_enabled())) {
                         if (!_score_debug_file_ready) {
                             var _score_debug_reset_file = file_text_open_write(_score_debug_file_path);
                             file_text_write_string(_score_debug_reset_file, "[SCORE_LANE] file_log_start path=" + _score_debug_file_path + " key=" + _score_debug_file_key);
@@ -14019,7 +14890,7 @@ function gv_draw_notebeam_canvas_core(_x1, _y1, _x2, _y2) {
 
         var ghost_parts_enabled = gv_use_tune_ghost_parts();
         var ghost_parts_alpha = gv_get_tune_other_parts_alpha();
-        var nb_target_ch = gv_get_target_tune_channel();
+        var nb_target_ch = gv_get_score_channel();
         var planned_min_visible_px = variable_struct_exists(global.timeline_cfg, "notebeam_planned_min_visible_px")
             ? max(0, real(global.timeline_cfg.notebeam_planned_min_visible_px))
             : 1.0;
@@ -14080,7 +14951,7 @@ function gv_draw_notebeam_canvas_core(_x1, _y1, _x2, _y2) {
             planned_view_pad_px: planned_view_pad_px,
             ghost_parts_enabled: ghost_parts_enabled,
             ghost_parts_alpha: ghost_parts_alpha,
-            target_tune_channel: nb_target_ch
+            score_channel: nb_target_ch
         };
 
         if (use_underlay_cache) {
@@ -14156,7 +15027,7 @@ function gv_draw_notebeam_canvas_core(_x1, _y1, _x2, _y2) {
                     planned_view_pad_px: planned_view_pad_px,
                     ghost_parts_enabled: ghost_parts_enabled,
                     ghost_parts_alpha: ghost_parts_alpha,
-                    target_tune_channel: nb_target_ch
+                    score_channel: nb_target_ch
                 };
 
                 surface_set_target(underlay_surf);

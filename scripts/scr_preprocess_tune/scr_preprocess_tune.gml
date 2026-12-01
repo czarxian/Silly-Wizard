@@ -1,3 +1,6 @@
+// PHASE 6 PENDING REMOVAL: legacy tune-event preprocessor remains only for runtime validation.
+// Do not add callers. The canonical playback builder is run_build in scr_tune_compile.
+//
 // scr_tune_preprocess — Tune preprocessing & play array builder
 // Purpose: Convert raw tune JSON (with unit-based timings and embellishments) into a playable MIDI event array.
 // Key functions: 
@@ -61,7 +64,8 @@ function scr_preprocess_tune(_tune, _overrides) {
 	var meta = variable_struct_get(tune_data, "tune_metadata");
 	var perf = variable_struct_get(tune_data, "performance");
 	var events = variable_struct_get(tune_data, "events");
-	events = tune_normalize_pickup_positions(events, meta);
+	events = tune_normalize_pickup_positions(events, meta,
+		variable_struct_exists(tune_data, "compiled") ? variable_struct_get(tune_data, "compiled") : undefined);
 	
 	// Debug: Check what's in the tune object
 	show_debug_message("  _tune.tune_data contents:");
@@ -77,7 +81,10 @@ function scr_preprocess_tune(_tune, _overrides) {
 	if (!is_undefined(override_bpm)) {
 		tempo_bpm = real(override_bpm);
 	}
-	var effective_quarter_bpm = tune_get_effective_quarter_bpm(tempo_bpm, meta.meter ?? "4/4");
+	var effective_quarter_bpm = timing_get_effective_quarter_bpm_from_beat_unit(
+		tempo_bpm,
+		real(meta[$ "tempo_beat_unit_fraction"] ?? 0),
+		string(meta[$ "meter"] ?? "4/4"));
 	
 	// Calculate unit_ms from BPM and unit note length
 	// BPM is quarter notes per minute, so ms_per_quarter = 60000 / BPM
@@ -171,8 +178,8 @@ function tune_parse_cut_measures_as_beats(_raw_measures, _meter) {
 	return measures * beats_per_measure;
 }
 
-/// @function tune_normalize_pickup_positions(_events, _meta)
-/// @description Detect and correct legacy pickup encoding where an initial zero-unit bar causes pickup notes to be labeled as measure 1. Recomputes measure/beat/division from total_units so measure 1 starts at the first full downbeat.
+/// @function tune_normalize_pickup_positions(_events, _meta, _compiled)
+/// @description Resolve event positions from compiled structure.measures and beat_grid metadata.
 /// @param {array} _events  Raw tune events array
 /// @param {struct} _meta   Tune metadata struct (meter, unit_note_length)
 /// @returns {array} Events with normalized measure/beat/division when a pickup is detected
@@ -180,58 +187,16 @@ function tune_parse_cut_measures_as_beats(_raw_measures, _meter) {
 /// @writes  none
 /// @objects none
 /// @callers scr_preprocess_tune
-function tune_normalize_pickup_positions(_events, _meta) {
+	function tune_normalize_pickup_positions(_events, _meta, _compiled = undefined) {
+	if (!is_struct(_compiled)) return _events;
+	var _structure = variable_struct_exists(_compiled, "structure") ? variable_struct_get(_compiled, "structure") : undefined;
+	var _grid = variable_struct_exists(_compiled, "beat_grid") ? variable_struct_get(_compiled, "beat_grid") : undefined;
+	if (!is_struct(_structure) || !is_struct(_grid)) return _events;
+	var _measures = variable_struct_exists(_structure, "measures") ? variable_struct_get(_structure, "measures") : [];
+	var _beats = variable_struct_exists(_grid, "beats") ? variable_struct_get(_grid, "beats") : [];
+	if (!is_array(_measures) || array_length(_measures) <= 0) return _events;
 	if (!is_array(_events) || array_length(_events) <= 0) return _events;
 
-	var meter = timing_normalize_time_sig(string(_meta[$ "meter"] ?? "4/4"));
-	var meter_parts = string_split(meter, "/");
-	var beats_per_measure = (array_length(meter_parts) >= 1) ? real(meter_parts[0]) : 4;
-	var beat_denom = (array_length(meter_parts) >= 2) ? real(meter_parts[1]) : 4;
-	if (beats_per_measure <= 0) beats_per_measure = 4;
-	if (beat_denom <= 0) beat_denom = 4;
-
-	var unit_note = string(_meta[$ "unit_note_length"] ?? "1/8");
-	var unit_multiplier = tune_note_fraction_to_quarter_multiplier(unit_note);
-	if (unit_multiplier <= 0) unit_multiplier = 0.5;
-
-	var units_per_beat = (4 / beat_denom) / unit_multiplier;
-	if (units_per_beat <= 0) return _events;
-	var units_per_measure = units_per_beat * beats_per_measure;
-
-	var eps = 0.0001;
-	var first_bar_units = -1;
-	var second_bar_units = -1;
-
-	for (var i = 0; i < array_length(_events); i++) {
-		var bar_ev = _events[i];
-		if (!is_struct(bar_ev)) continue;
-		if (string(bar_ev[$ "type"] ?? "") != "structure") continue;
-		if (string(bar_ev[$ "structure"] ?? "") != "bar") continue;
-
-		var bar_units = real(bar_ev[$ "total_units"] ?? 0);
-		if (bar_units <= eps) continue; // Ignore startup bars like "||" at unit 0.
-
-		if (first_bar_units < 0) {
-			first_bar_units = bar_units;
-		} else if (bar_units > first_bar_units + eps) {
-			second_bar_units = bar_units;
-			break;
-		}
-	}
-
-	if (first_bar_units <= eps) return _events;
-
-	var effective_measure_units = units_per_measure;
-	if (second_bar_units > first_bar_units + eps) {
-		var inferred_units = second_bar_units - first_bar_units;
-		if (inferred_units > eps) {
-			effective_measure_units = inferred_units;
-		}
-	}
-
-	if (!(first_bar_units < (effective_measure_units - eps))) return _events;
-
-	var pickup_units = first_bar_units;
 	var out = array_create(array_length(_events));
 
 	for (var j = 0; j < array_length(_events); j++) {
@@ -242,32 +207,40 @@ function tune_normalize_pickup_positions(_events, _meta) {
 		}
 
 		var total_units = real(ev[$ "total_units"] ?? 0);
-		var measure = 1;
+		var measure = -1;
 		var beat = 1;
 		var division = 0;
-
-		if (total_units < pickup_units - eps) {
-			measure = 0;
-			beat = floor(total_units / units_per_beat) + 1;
-			var units_into_pickup_beat = total_units - (beat - 1) * units_per_beat;
-			division = units_into_pickup_beat / units_per_beat;
-		} else {
-			var shifted_units = total_units - pickup_units;
-			measure = floor(shifted_units / effective_measure_units) + 1;
-			var units_into_measure = shifted_units - (measure - 1) * effective_measure_units;
-			beat = floor(units_into_measure / units_per_beat) + 1;
-			var units_into_beat = units_into_measure - (beat - 1) * units_per_beat;
-			division = units_into_beat / units_per_beat;
+		var measure_start = 0;
+		var measure_end = 0;
+		for (var measure_index = 0; measure_index < array_length(_measures); measure_index++) {
+			var measure_row = _measures[measure_index];
+			if (!is_struct(measure_row)) continue;
+			var candidate_start = real(measure_row[$ "start_units"] ?? 0);
+			var candidate_end = real(measure_row[$ "end_units"] ?? candidate_start);
+			if (total_units >= candidate_start - 0.0001 && total_units < candidate_end - 0.0001) {
+				measure = floor(real(measure_row[$ "expanded_index"] ?? measure_index));
+				measure_start = candidate_start;
+				measure_end = candidate_end;
+				break;
+			}
 		}
-
+		if (measure < 0) { out[j] = ev; continue; }
+		for (var beat_index = 0; beat_index < array_length(_beats); beat_index++) {
+			var beat_row = _beats[beat_index];
+			if (!is_struct(beat_row)) continue;
+			var beat_units = real(beat_row[$ "units_from_start"] ?? 0);
+			if (beat_units <= total_units + 0.0001) {
+				beat = max(1, floor(real(beat_row[$ "beat_index"] ?? beat)));
+				division = clamp((total_units - beat_units) / max(0.0001, measure_end - measure_start), 0, 1);
+			}
+		}
 		ev[$ "measure"] = measure;
 		ev[$ "beat"] = beat;
 		ev[$ "division"] = division;
 		out[j] = ev;
 	}
 
-	show_debug_message("  Applied pickup normalization: pickup_units=" + string_format(pickup_units, 0, 4)
-		+ ", measure_units=" + string_format(effective_measure_units, 0, 4));
+	show_debug_message("  Applied compiled pickup normalization from L0/L1 structure.");
 
 	return out;
 }
@@ -1289,10 +1262,7 @@ function tune_export_playable_events_csv(_playable_array, _tune_filename) {
 	filename = "playable_events_" + filename + ".csv";
 	
 	// Save under the primary runtime data root.
-	var data_root = script_exists(asset_get_index("scr_data_paths_get_primary_root"))
-		? scr_data_paths_get_primary_root()
-		: "datafiles/";
-	var filepath = data_root + filename;
+	var filepath = scr_path("exports") + filename;
 	
 	// Open file for writing
 	var file = file_text_open_write(filepath);

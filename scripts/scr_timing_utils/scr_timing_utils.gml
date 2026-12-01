@@ -71,3 +71,22 @@ function timing_get_effective_quarter_bpm(_bpm, _time_sig) {
 
     return bpm;
 }
+
+/// @function timing_get_effective_quarter_bpm_from_beat_unit(_bpm, _beat_unit_fraction, _time_sig)
+/// @description Convert displayed BPM to quarter-note BPM using the beat unit declared by the ABC
+///              Q: field (e.g. `Q:3/8=106`). Falls back to meter inference when no beat unit was
+///              stated, preserving existing behaviour for bare `Q:106`.
+/// @param {real}   _bpm                 Displayed tempo
+/// @param {real}   _beat_unit_fraction  Declared beat length as a fraction of a whole note; 0 when absent
+/// @param {string} _time_sig            Time signature, used only for the inference fallback
+/// @returns {real}  Quarter-note BPM suitable for ms-per-beat calculations
+function timing_get_effective_quarter_bpm_from_beat_unit(_bpm, _beat_unit_fraction, _time_sig) {
+    var bpm = real(_bpm);
+    if (bpm <= 0) bpm = 120;
+
+    var unit = real(_beat_unit_fraction ?? 0);
+    if (unit <= 0) return timing_get_effective_quarter_bpm(bpm, _time_sig);
+
+    // A quarter note is 1/4 of a whole, so the declared unit scales directly.
+    return bpm * (unit / 0.25);
+}

@@ -1,1 +1,14 @@
 .vscode/
+
+# If all of your sprite sources are in this repo you can stick a "!" in front of this to track this file. Otherwise this file is machine-specific and should be ignored.
+sprites.import.json
+# This is a cache file for speeding up subsequent pipeline operations. It should not be tracked in git.
+sprites.info.json
+
+# Local backups and the retired packaged shortcut.
+*.yy.bak_*
+*.yyp.bak_*
+/datafiles/Silly-Wizard.lnk
+
+# Paused renderer experiment, including its downloaded tools and build outputs.
+/tools/score_renderer/

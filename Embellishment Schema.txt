@@ -1,0 +1,354 @@
+Embellishment Schema
+SECTION 1 — Canonical Embellishment Library Schema (Final Draft)
+Each embellishment record contains the following fields:
+
+Identity & Classification
+emb_id — Stable unique identifier.
+
+category — High‑level class (grace_note, strike, grip, throw, doubling, taorluath, piobaireachd_movement, etc.).
+
+variant_id (optional) — Identifies alternative executions of the same movement.
+
+is_default — Boolean (0/1) indicating the default variant.
+
+Naming & Representation
+name — Human‑readable display name.
+
+alias (optional) — Shorthand or historical name.
+
+Pattern & Components
+pattern — ABC shorthand representation (stored without braces).
+
+components — Expanded note sequence, comma‑separated.
+Must correspond 1:1 with timing_ratio.
+
+Timing & Anchor
+timing_ratio — Positive decimal values defining relative durations of each component.
+
+anchor — Index (1..N) identifying the component that aligns with the beat of the target note.
+
+Bagpipe embellishments do not have allocated rhythmic time; they “steal” time from surrounding melody notes.
+
+anchor = 1 → embellishment begins on the beat; time is taken from the target note.
+
+anchor > 1 → pre‑anchor components steal time from the preceding note; post‑anchor components steal time from the target note.
+
+Anchor differences are one of the most common variant distinctions (e.g., pipe‑band vs solo doublings; pipe‑band vs solo taorluath).
+
+Prior/Target Semantics
+prior_note — Note preceding the embellishment, or * meaning “any bagpipe note.”
+
+target_note — Note the embellishment resolves onto, or * meaning “any bagpipe note.”
+Blank values are not allowed.
+
+Impossible combinations are permitted; they simply never match during tune compilation.
+
+Voice
+voice — Instrument context (pipes; drums later).
+
+Canntaireachd
+canntaireachd (optional) — Formal written vocable(s).
+
+cannt_short (optional) — Pronunciation‑oriented short form.
+
+Source & Notes
+source_ms (optional) — Metadata only; not used by the pipeline.
+
+notes (optional) — Human explanation or historical context.
+
+Piobaireachd Movements
+Piobaireachd movements are included in preliminary form and may require refinement in later phases.
+
+Future UI
+This library is a starting point. A UI will later be built to view, modify, and add embellishment definitions. Categories may be standardized further, but the column schema will remain stable.
+
+
+
+Loader & Validator Rules (Finalized with ABC Semantics)
+2.1 ABC Case Sensitivity & Note Semantics
+The loader treats ABC note letters exactly as printed:
+
+Octave rules (Highland pipes)
+G, A, B → low notes
+
+c, d, e, f, g, a → high notes
+
+There is no low/high distinction beyond case.
+
+High A is simply a.
+
+Low A is simply A.
+
+Accidentals
+Highland pipes assume:
+
+C♯ and F♯
+
+For Highland pipes:
+
+c and f are treated as C♯ and F♯
+
+=c and =f are treated as C♮ and F♮
+
+The loader preserves the printed accidental but interprets it under Highland pipe rules.
+
+Case sensitivity
+All pattern matching is case‑sensitive:
+
+{g} ≠ {G}
+
+{d} ≠ {D}
+
+{GdGe} must match exactly
+
+This is essential for correct octave interpretation.
+
+2.2 Gracenote & Embellishment Notation
+Single gracenotes
+A single gracenote is printed as:
+
+Code
+{g}c
+Meaning:
+
+pattern = g
+
+target_note = c
+
+prior_note = melody note before {g}
+
+Multi‑step embellishments
+Printed as:
+
+Code
+{gdc}d
+Meaning:
+
+pattern = gdc
+
+target_note = d
+
+prior_note = melody note before {gdc}
+
+Printed ABC vs actual execution
+Some printed patterns do not reflect actual execution.
+
+Example:
+
+{gdc} always prints the light throw form
+
+but the player or tune may require the heavy throw form
+
+The loader uses:
+
+pattern → recognition
+
+components → execution
+
+timing_ratio → audible duration
+
+anchor → beat alignment
+
+This distinction is central to Phase 5.
+
+2.3 No Embellishment Chaining (for now)
+You confirmed:
+
+“No rule for embellishment chaining. When we come across it we will deal with it.”
+
+So the loader currently assumes:
+
+{g}{d}c is two separate embellishments
+
+{gdc} is one embellishment
+
+Chaining will be added later if needed.
+
+2.4 Prior/Target Note Resolution
+prior_note
+The melody note immediately preceding {pattern}.
+
+If the prior note has its own gracenote or embellishment, the loader extracts the melody note, not the grace note.
+
+target_note
+The melody note immediately following {pattern}.
+
+Blank target notes are not allowed in the canonical library.
+
+wildcard *
+Means “any valid bagpipe note.”
+
+Impossible combinations are allowed; they simply never match.
+
+2.5 Component & Timing Interpretation
+components
+The actual notes played during the embellishment.
+
+These may differ from the printed ABC pattern.
+
+timing_ratio
+Defines the relative duration of each component.
+
+Example:
+
+Light throw {gdc}:
+
+components = G,d,c
+
+timing_ratio = 2,1,2
+
+Meaning:
+
+G lasts twice as long as d
+
+c lasts twice as long as d
+
+total embellishment duration = sum(ratios) × base_time
+
+base_time
+A configurable value (in ms) representing the duration of a ratio value of 1.
+
+Base time may vary by:
+
+player skill
+
+tune style
+
+rhythm
+
+user preference
+
+The pipeline computes:
+
+Code
+component_duration[i] = timing_ratio[i] × base_time
+2.6 Anchor Interpretation
+anchor
+Index (1..N) identifying the component that aligns with the beat of the target note.
+
+Bagpipe embellishments do not have allocated rhythmic time.
+They steal time from surrounding melody notes.
+
+anchor = 1
+Embellishment begins on the beat.
+All embellishment time is taken from the target note.
+
+anchor > 1
+Embellishment begins before the beat.
+
+Pre‑anchor components steal time from the preceding note
+
+Post‑anchor components steal time from the target note
+
+Variants differ primarily in anchor
+Examples:
+
+Doubling (pipe‑band): anchor = 1
+
+Doubling (solo): anchor = 2
+
+Taorluath (band): anchor = 1
+
+Taorluath (solo/NZ): anchor = 4
+
+Heavy throw: anchor = 4
+
+Light throw: anchor = 3
+
+Anchor differences are musically meaningful and must be preserved.
+
+2.7 Variant Selection
+Variants are selected using:
+
+pattern
+
+prior_note
+
+target_note
+
+category
+
+is_default
+
+Rules:
+
+If multiple variants match, choose the one with is_default = 1.
+
+Players may override defaults globally.
+
+Tunes may override defaults locally.
+
+Some rows currently marked as variants may later be reclassified (e.g., prior‑specific rows).
+
+2.8 Piobaireachd Handling (Tentative)
+Piobaireachd movements are included in preliminary form.
+
+Current rules:
+
+Piobaireachd timing may differ from proportional timing.
+
+Anchor semantics may differ (vocables imply beat alignment).
+
+Some movements have multiple documented forms.
+
+Target notes may be wildcard until refined.
+
+The loader treats piobaireachd movements as:
+
+category = piobaireachd_movement
+
+timing_model = piobaireachd (placeholder)
+
+anchor = as defined
+
+components = as defined
+
+timing_ratio = used as proportional fallback until piobaireachd timing is implemented
+
+This satisfies Phase 5 without committing to full piobaireachd support.
+
+2.9 Validation Rules
+The validator checks:
+
+Structural
+pattern is non‑empty
+
+components length matches timing_ratio length
+
+anchor ∈ [1..N]
+
+target_note is not blank
+
+category is recognized
+
+emb_id is unique
+
+Lookup
+pattern + target + prior resolves to exactly one row
+
+variants are consistent
+
+wildcard rows do not shadow specific rows
+
+Timing
+timing_ratio values are positive
+
+base_time is defined
+
+component durations are computable
+
+2.10 Base Time Defaults
+
+The base time is the value in ms of the embellishment ratio 1.
+It is the time of a standard gracenote.
+Base times can be changed by tune, by rhythm type, and by player preferences.
+
+Default base_time = 25 ms
+Common alternatives: 30 ms, 25 ms, 20 ms, 15 ms
+
+Player/tune/rhythm dependent
+Ratio values scale linearly with base_time
+If a base time is 20ms and an embellishment rations are 2, 1, 2, the timing is 40 ms, 20 ms, 40ms.
+
+The first tune catalog uses proportional timing only.
+Piobaireachd timing will be introduced in a later phase once the piobaireachd movement model is fully defined.

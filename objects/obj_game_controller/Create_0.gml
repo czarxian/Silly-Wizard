@@ -72,49 +72,20 @@ if (!variable_global_exists("METRONOME_SAMPLE_PRIORITY")) {
 	global.METRONOME_SAMPLE_PRIORITY = 5;
 }
 
-//Create Globals
-	// Optional tune content root override loaded from JSON config (runtime_paths.json).
-	// Leave unset/blank in config to use AUTO content-root detection.
-	if (!variable_global_exists("primary_data_root_override")) {
-		var _cfg_root_override = "";
-		if (script_exists(asset_get_index("scr_data_paths_load_primary_root_from_config"))) {
-			_cfg_root_override = scr_data_paths_load_primary_root_from_config();
-		} else if (script_exists(asset_get_index("scr_tune_library_load_root_override_from_config"))) {
-			_cfg_root_override = scr_tune_library_load_root_override_from_config();
-		}
-		global.primary_data_root_override = _cfg_root_override;
-	}
-
-	// Legacy mirror while migration is in progress.
-	if (!variable_global_exists("tune_library_root_override")) {
-		global.tune_library_root_override = (global.primary_data_root_override != "")
-			? (global.primary_data_root_override + "tunes/")
-			: "";
-	}
-
-	// Diagnostic: print resolved content/user-data roots at boot to verify IDE vs packaged behavior.
-	var _resolved_user_root = script_exists(asset_get_index("scr_data_paths_get_user_data_root"))
-		? scr_data_paths_get_user_data_root()
-		: "datafiles/";
-	var _resolved_content_root = script_exists(asset_get_index("scr_data_paths_get_content_root"))
-		? scr_data_paths_get_content_root()
-		: _resolved_user_root;
-	var _paths_ide_mode = script_exists(asset_get_index("scr_data_paths_is_ide_runtime"))
-		? scr_data_paths_is_ide_runtime()
-		: false;
-	show_debug_message("[PATHS] ide_mode=" + string(_paths_ide_mode));
-	show_debug_message("[PATHS] user_data_root=" + _resolved_user_root);
-	show_debug_message("[PATHS] content_root=" + _resolved_content_root);
+// Create the fixed writable layout before any persisted state is loaded.
+	var _paths_migrated = scr_paths_migrate();
+	show_debug_message("[PATHS] ide_mode=" + string(scr_path_is_ide_runtime()));
+	show_debug_message("[PATHS] tune_workspace=" + scr_path("tunes"));
+	show_debug_message("[PATHS] data_root=" + scr_path("data"));
+	show_debug_message("[PATHS] migration=" + string(_paths_migrated));
 	if (script_exists(asset_get_index("diag_session_marker_write"))) {
 		diag_session_marker_write("startup", -1);
 	}
 
-	// Build tune library using runtime-resolved root (supports zipped/package distribution).
-	var _tune_root = script_exists(asset_get_index("scr_tune_library_get_runtime_root"))
-		? scr_tune_library_get_runtime_root()
-		: "datafiles/tunes/";
-	scr_build_tune_library(_tune_root);
-	global.emb_library = load_embellishment_library("embellishments.json");
+	// The picker loads the shipped derived index. Rebuilding remains an explicit action because
+	// packaged Included Files are not guaranteed to be enumerable or writable.
+	var _emb_library_path = scr_path("library") + "Embellishment Library.csv";
+	global.emb_library = load_embellishment_library(_emb_library_path);
 
 	// Initialize game visualization controls
 	if (!variable_global_exists("timeline_cfg") || !is_struct(global.timeline_cfg)) {
@@ -207,7 +178,7 @@ if (!variable_global_exists("METRONOME_SAMPLE_PRIORITY")) {
 			global.loop_jump_to_selection = false;
 		}
 		if (!variable_global_exists("LOOP_COMPARE_DUMP_ENABLED")) {
-			global.LOOP_COMPARE_DUMP_ENABLED = true;
+			global.LOOP_COMPARE_DUMP_ENABLED = false;
 		}
 	if (room == Room_main_menu) {
 		global.pending_layer_mode = "main";
@@ -238,6 +209,11 @@ if (!variable_global_exists("METRONOME_SAMPLE_PRIORITY")) {
 	global.midi_output_device=0;
 	global.midi_output_device_name="not selected";
 	global.midi_ouput_channel=0;
+	global.midi_output_readiness = {
+		status: "unavailable", message: "MIDI output is not initialized.",
+		device: -1, device_name: "", opened_by_service: false,
+		configured_name: "", selection_index: -1, selection_name: "", next_check_us: 0
+	};
 
 	// Chanter MIDI output mapping selection
 	global.MIDI_chanter_options = ["default", "blair"];
@@ -295,4 +271,3 @@ if (script_exists(asset_get_index("scoring_player_settings_load_for_player"))) {
 if (script_exists(asset_get_index("scoring_tune_overrides_load_for_player"))) {
 	scoring_tune_overrides_load_for_player(global.current_player_id);
 }
-

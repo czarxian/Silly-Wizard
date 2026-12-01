@@ -68,14 +68,210 @@
 		midi_error_manual_checking(0);
 	}
 
+	/// @function MIDI_output_prime_start(_device)
+	/// @description Send gameplay's immediate device-0 constructed prime while retaining the selected output.
+	/// @param {real} _device MIDI output device index.
+	/// @returns {bool} Whether the selected output is available and the messages were submitted.
+	/// @reads MIDI output device list and open state
+	/// @writes MIDI output message buffer, MIDI output, debug output
+	/// @objects none
+	/// @callers MIDI_output_readiness_step
+	function MIDI_output_prime_start(_device) {
+		if (!is_real(_device) || _device < 0 || floor(_device) != _device
+			|| _device >= midi_output_device_count() || !midi_output_device_is_open(_device)) {
+			show_debug_message("[MIDI-OUTPUT] Cannot prime an unavailable output.");
+			return false;
+		}
+		if (!midi_output_device_is_open(0)) {
+			show_debug_message("[MIDI-OUTPUT] Prime target 0 is not open; messages may not be delivered.");
+		}
+		show_debug_message("[MIDI-OUTPUT] Prime target 0; configured output "
+			+ string(_device) + " '" + midi_output_device_name(_device) + "'.");
+		midi_output_message_clear();
+		midi_output_message_byte(144);
+		midi_output_message_byte(65);
+		midi_output_message_byte(110);
+		midi_output_message_send(0);
+		midi_output_message_clear();
+		midi_output_message_byte(128);
+		midi_output_message_byte(65);
+		midi_output_message_byte(0);
+		midi_output_message_send(0);
+		return true;
+	}
+
+	/// @function MIDI_output_readiness_set(_status, _message)
+	/// @description Publish and log a selected-output readiness transition.
+	/// @param {string} _status Readiness status.
+	/// @param {string} _message User-facing status.
+	/// @returns {undefined}
+	/// @reads global.midi_output_readiness
+	/// @writes global.midi_output_readiness, debug output
+	/// @objects none
+	/// @callers MIDI_output_readiness_step, MIDI_output_readiness_invalidate
+	function MIDI_output_readiness_set(_status, _message) {
+		var _state = global.midi_output_readiness;
+		if (_state.status != _status || _state.message != _message) {
+			show_debug_message("[MIDI-OUTPUT] " + _message);
+		}
+		_state.status = _status;
+		_state.message = _message;
+	}
+
+	/// @function MIDI_output_readiness_invalidate(_message, _close_owned)
+	/// @description Invalidate readiness; optionally close a service-owned output.
+	/// @param {string} _message User-facing reason.
+	/// @param {bool} [_close_owned] Close the previously selected service-owned device if still available.
+	/// @returns {undefined}
+	/// @reads global.midi_output_readiness, MIDI output identity and open state
+	/// @writes global.midi_output_readiness, MIDI output and debug output
+	/// @objects none
+	/// @callers MIDI_output_readiness_step, MIDI_stop_checking_messages_and_errors, scr_settings_OK, calibration loopback starts
+	function MIDI_output_readiness_invalidate(_message, _close_owned = false) {
+		if (!variable_global_exists("midi_output_readiness") || !is_struct(global.midi_output_readiness)) return;
+		var _state = global.midi_output_readiness;
+		if (_close_owned && _state.opened_by_service && _state.device >= 0
+			&& _state.device < midi_output_device_count()
+			&& midi_output_device_name(_state.device) == _state.device_name
+			&& midi_output_device_is_open(_state.device)) {
+			midi_output_device_close(_state.device);
+		}
+		_state.device = -1;
+		_state.device_name = "";
+		_state.opened_by_service = false;
+		_state.next_check_us = 0;
+		MIDI_output_readiness_set("unavailable", _message);
+	}
+
+	/// @function MIDI_output_readiness_step()
+	/// @description Open the configured output and send the device-0 prime in the main menu; monitor readiness.
+	/// @returns {undefined}
+	/// @reads global.midi_output_readiness, global.midi_output_device, global.midi_output_device_name, global.tune_picker, global.timing_calibration, room
+	/// @writes global.midi_output_readiness, global.midi_output_device, global.midi_output_device_name, MIDI output and debug output
+	/// @objects obj_tune_picker (read)
+	/// @callers obj_game_controller Begin Step
+	function MIDI_output_readiness_step() {
+		var _state = global.midi_output_readiness;
+		if (room != Room_main_menu) return;
+		var _cal = variable_global_exists("timing_calibration") ? global.timing_calibration : undefined;
+		var _advanced = false;
+		var _cal_preview = false;
+		if (is_struct(_cal)) {
+			var _keys = ["midi_loopback", "external_audio_loopback"];
+			for (var _i = 0; _i < array_length(_keys); _i++) {
+				var _mode = variable_struct_exists(_cal, _keys[_i]) ? _cal[$ _keys[_i]] : undefined;
+				if (is_struct(_mode) && bool(_mode.active ?? false)) _advanced = true;
+			}
+			if (variable_struct_exists(_cal, "calibration_preview") && is_struct(_cal.calibration_preview)) {
+				_cal_preview = bool(_cal.calibration_preview.loop_active ?? false)
+					|| bool(_cal.calibration_preview.active ?? false);
+			}
+		}
+		if (_advanced) return;
+		if (_cal_preview || (variable_global_exists("tune_picker") && instance_exists(global.tune_picker)
+			&& variable_instance_exists(global.tune_picker, "audio_preview") && global.tune_picker.audio_preview.active)) return;
+
+		var _selection = global.midi_output_device;
+		var _name = string(_state.configured_name);
+		if (_selection != _state.selection_index || _name != _state.selection_name) {
+			MIDI_output_readiness_invalidate("MIDI output selection changed.", true);
+			_state.selection_index = _selection;
+			_state.selection_name = _name;
+		}
+
+		var _now = get_timer();
+		if (_now < _state.next_check_us) return;
+		_state.next_check_us = _now + 100000;
+
+		var _count = midi_output_device_count();
+		var _index = _selection;
+		var _selected_valid = is_real(_index) && _index >= 0 && floor(_index) == _index && _index < _count
+			&& midi_output_device_name(_index) == _name;
+		if (!_selected_valid) {
+			_index = -1;
+			for (var _i = 0; _i < _count; _i++) {
+				if (midi_output_device_name(_i) == _name) {
+					_index = _i;
+					break;
+				}
+			}
+			if (_index >= 0) {
+				global.midi_output_device = _index;
+				global.midi_output_device_name = _name;
+				_state.selection_index = _index;
+			}
+		}
+		if (_index >= 0 && global.midi_output_device_name != _name) global.midi_output_device_name = _name;
+		if (_index < 0) {
+			if (_state.status != "unavailable" || _state.device >= 0) {
+				MIDI_output_readiness_invalidate("Selected MIDI output is unavailable.", true);
+			} else {
+				MIDI_output_readiness_set("unavailable", "Selected MIDI output is unavailable.");
+			}
+			_state.next_check_us = _now + 1000000;
+			return;
+		}
+		if (_state.status == "ready" && _state.device == _index && _state.device_name == _name
+			&& midi_output_device_is_open(_index)) return;
+		if (_state.status != "unavailable" || _state.device >= 0) {
+			MIDI_output_readiness_invalidate("MIDI output was closed or changed.", true);
+		}
+
+		var _opened = !midi_output_device_is_open(_index);
+		if (_opened) midi_output_device_open(_index);
+		if (!midi_output_device_is_open(_index)) {
+			MIDI_output_readiness_set("unavailable", "Selected MIDI output could not be opened.");
+			_state.next_check_us = _now + 1000000;
+			return;
+		}
+		_state.device = _index;
+		_state.device_name = _name;
+		_state.opened_by_service = _opened;
+		if (!MIDI_output_prime_start(_index)) {
+			MIDI_output_readiness_invalidate("Selected MIDI output could not be primed.", true);
+			_state.next_check_us = _now + 1000000;
+			return;
+		}
+		MIDI_output_readiness_set("ready", "MIDI output ready: " + _state.device_name + ".");
+	}
+
+	/// @function MIDI_output_readiness_reason()
+	/// @description Return a blocking reason unless the configured selected output is ready.
+	/// @returns {string} Empty when ready, otherwise a user-facing reason.
+	/// @reads global.midi_output_readiness, global.midi_output_device, global.midi_output_device_name, global.timing_calibration, MIDI output identity and open state
+	/// @writes none
+	/// @objects none
+	/// @callers scr_tune_workbench_preview_play, scr_tune_workbench_preview_step, timing_calibration_start_preview_click, timing_calibration_step_preview_click
+	function MIDI_output_readiness_reason() {
+		var _state = global.midi_output_readiness;
+		if (_state.status != "ready") return _state.message;
+		if (variable_global_exists("timing_calibration") && is_struct(global.timing_calibration)) {
+			var _cal = global.timing_calibration;
+			var _keys = ["midi_loopback", "external_audio_loopback"];
+			for (var _i = 0; _i < array_length(_keys); _i++) {
+				var _mode = variable_struct_exists(_cal, _keys[_i]) ? _cal[$ _keys[_i]] : undefined;
+				if (is_struct(_mode) && bool(_mode.active ?? false)) return "MIDI output is in use by calibration.";
+			}
+		}
+		if (_state.device != global.midi_output_device || _state.device_name != string(global.midi_output_device_name)
+			|| _state.device_name != _state.configured_name
+			|| _state.device < 0 || _state.device >= midi_output_device_count()
+			|| midi_output_device_name(_state.device) != _state.device_name || !midi_output_device_is_open(_state.device)) {
+			return "Selected MIDI output changed or became unavailable.";
+		}
+		return "";
+	}
+
 
 
 //Start manual checking
 	/// @function MIDI_start_manual_check_messages()
-	/// @description Enable manual MIDI input/error checking and initialize timing diagnostic globals. Plays a brief E note to prime the output buffer.
-	/// @reads   global.MIDI_TIMING_DIAG_ENABLED
-	/// @writes  global.MIDI_TIMING_DIAG_ENABLED, global.MIDI_TIMING_DIAG_LOG_INTERVAL_MS, global.midi_input_clock_offset_ms, global.midi_timing_delay_buf, global.midi_timing_skew_buf, global.midi_timing_delay_head, global.midi_timing_delay_count, global.midi_timing_diag_last_log_ms, global.midi_timing_diag_zero_count, global.midi_timing_diag_negative_raw_count, global.midi_timing_diag_source_midi_count, global.midi_timing_diag_source_wall_count
-	/// @callers obj_game_controller Create
+	/// @description Enable manual MIDI polling, initialize timing diagnostics and submit the existing device-0 prime.
+	/// @returns {undefined}
+	/// @reads global.MIDI_TIMING_DIAG_ENABLED
+	/// @writes global.MIDI_TIMING_DIAG_ENABLED, global.MIDI_TIMING_DIAG_LOG_INTERVAL_MS, global.midi_input_clock_offset_ms, global.midi_timing_delay_buf, global.midi_timing_skew_buf, global.midi_timing_delay_head, global.midi_timing_delay_count, global.midi_timing_diag_last_log_ms, global.midi_timing_diag_zero_count, global.midi_timing_diag_negative_raw_count, global.midi_timing_diag_source_midi_count, global.midi_timing_diag_source_wall_count, MIDI output and debug output
+	/// @objects none
+	/// @callers start_play
 	function MIDI_start_manual_check_messages()
 	{
 		MIDI_enable_manual_polling();//Enables manual checking of MIDI Messages and errors
@@ -196,11 +392,12 @@ function MIDI_timing_diag_record_poll_delay(_delay_ms, _raw_skew_ms = 0, _clock_
 //```
 
 /// @function MIDI_process_messages()
-/// @description Process all buffered MIDI input messages for the current frame. Converts raw MIDI to canonical notes, routes to game viz (gv_on_player_note_on/off), passes through to MIDI output, and optionally logs to event history.
-/// @reads   global.midi_input_device, global.midi_output_device, global.chanter_channel, global.midi_input_clock_offset_ms, global.MIDI_chanter, global.tune_start_real, global.EVENT_HISTORY_ENABLED, global.EVENT_RUNTIME_CAPTURE_ENABLED, global.enable_current_note_layer, global.current_tune_name, global.timeline_cfg
+/// @description Process buffered input normally, or drain it during Workbench preview without gameplay/history capture or new MIDI-thru notes.
+/// @returns {undefined}
+/// @reads   global.tune_picker.audio_preview, global.midi_input_device, global.midi_output_device, global.chanter_channel, global.midi_input_clock_offset_ms, global.MIDI_chanter, global.tune_start_real, global.EVENT_HISTORY_ENABLED, global.EVENT_RUNTIME_CAPTURE_ENABLED, global.enable_current_note_layer, global.current_tune_name, global.timeline_cfg
 /// @writes  global.midi_input_clock_offset_ms (re-anchor on drift)
-/// @objects none (calls gv_on_player_note_on/off, cn_panel_on_player_note_on/off, event_history_add)
-/// @callers obj_game_controller Step (called every frame during active MIDI session)
+/// @objects obj_tune_picker (read); normal path calls game-viz, panel and history handlers
+/// @callers obj_game_controller Begin Step, scr_tune_workbench_preview_stop (drain while still active)
 function MIDI_process_messages()
 	{
 		////Loops through each MIDI Input Message…
@@ -210,6 +407,31 @@ function MIDI_process_messages()
 		byte3=0;
 		byte2note=0;
 		messages = midi_input_message_count(global.midi_input_device);
+		if (scr_tune_workbench_preview_is_active()) {
+			var _preview = global.tune_picker.audio_preview;
+			if (_preview.device >= 0 && _preview.device < midi_output_device_count()
+				&& midi_output_device_name(_preview.device) == _preview.device_name
+				&& midi_output_device_is_open(_preview.device)) {
+				var _chanter = variable_global_exists("MIDI_chanter") && !is_undefined(global.MIDI_chanter)
+					? global.MIDI_chanter : "default";
+				// Release any pre-preview MIDI-thru note, but never open a new one.
+				for (var _pi = 0; _pi < messages; _pi++) {
+					if (midi_input_message_size(global.midi_input_device, _pi) < 3) continue;
+					var _status = midi_input_message_byte(global.midi_input_device, _pi, 0);
+					var _kind = _status & 240;
+					var _velocity = midi_input_message_byte(global.midi_input_device, _pi, 2);
+					if (_kind != 128 && !(_kind == 144 && _velocity == 0)) continue;
+					var _note = midi_input_message_byte(global.midi_input_device, _pi, 1);
+					var _canonical = chanter_midi_to_canonical(_note, _chanter, _status & 15);
+					if (string_length(_canonical) > 0) {
+						var _mapped = chanter_canonical_to_midi(_canonical, _chanter);
+						if (!is_undefined(_mapped)) _note = _mapped;
+					}
+					MIDI_send_tune_note(_preview.device, { type: "note_off", channel: 0, note: _note, velocity: 0 });
+				}
+			}
+			return;
+		}
 
 		static _cal_is_active_idx = -1;
 		static _cal_is_active_has = false;
@@ -505,6 +727,25 @@ function MIDI_process_messages()
 	}
 }
 
+/// @function MIDI_send_tune_note(_device, _event)
+/// @description Dispatch a prepared note event through the shared Giavapps MIDI output path.
+/// @param {real} _device Open output device index.
+/// @param {struct} _event Valid note_on or note_off with channel, note and velocity.
+/// @returns {undefined}
+/// @reads function parameters
+/// @writes MIDI output only
+/// @objects none
+/// @callers script_tune_callback_batched, MIDI_process_messages, scr_tune_workbench_preview_step, scr_tune_workbench_preview_stop
+function MIDI_send_tune_note(_device, _event) {
+	if (_event.type == "note_on") {
+		midi_output_message_send_short(_device, 144 + _event.channel, _event.note, _event.velocity);
+	} else if (_event.type == "note_off") {
+		midi_output_message_send_short(_device, 128 + _event.channel, _event.note, 0);
+	} else {
+		show_debug_message("[MIDI] Expected a prepared note event, received " + string(_event.type));
+	}
+}
+
 /// @function MIDI_send_off()
 /// @description Send MIDI note-off for all 128 notes on all 16 channels to the current output device. Call on tune end or stop.
 /// @reads   global.midi_output_device
@@ -545,9 +786,14 @@ function MIDI_check_errors() 	{
 }
 
 /// @function MIDI_stop_checking_messages_and_errors()
-/// @description Disable manual MIDI checking and close all input/output devices.
+/// @description Invalidate selected-output readiness, disable polling, and close all MIDI devices.
+/// @returns {undefined}
+/// @reads global.midi_output_readiness
+/// @writes global.midi_output_readiness, MIDI input/output and debug output
+/// @objects none
 /// @callers obj_game_controller Destroy, scr_button_scripts
 function MIDI_stop_checking_messages_and_errors()  {
+	MIDI_output_readiness_invalidate("MIDI outputs closed.");
 	MIDI_disable_manual_polling();//Disables manual checking of MIDI Messages and errors
 	midi_input_device_close_all();
 	midi_output_device_close_all();

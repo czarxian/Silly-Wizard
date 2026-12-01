@@ -4,6 +4,12 @@
 **Supersedes:** the implicit contract of the Excel VBA pipeline (`EXCEL_VBA_MAP.md`) and the ad-hoc
 structure reconstruction described in `STRUCTURE_TIME_UNIFICATION_REVIEW_2026-07-30.md`.
 
+**Phase 6 runtime authority:** manifest-backed tune loading, compiled artifacts, and `run_build`
+are the only supported tune-music runtime path. Legacy tune-event JSON, `scr_tune_load_json`,
+`scr_tune_load_to_struct`, `scr_preprocess_tune`, shadow-diff tooling, manifest backfill, and
+`legacy_events` are migration/validation-only surfaces marked for removal after the Phase 6
+manual runtime gate.
+
 This document defines *what the pieces are and how they relate*. It does not define
 implementation order — see `PROJECT_PLAN.md` for phases.
 
@@ -388,6 +394,14 @@ set, grace ms, BPM, timing map id + source. A score without this is not comparab
 
 ## 9. Diagnostics
 
+The ABC phase detector recognizes two consecutive short spans bracketed by full bars as an
+internal complement/pickup pair only when their original durations sum to one measure within
+numerical epsilon. The join is not a downbeat; absolute note times and written span boundaries
+stay intact. For a longer closing fragment followed by a short lead-in at a section close, a
+nonmatching sum produces `internal_pickup_pair_mismatch` without changing the existing
+classification or repairing the source. Regenerate affected compiled artifacts together:
+removing a false downbeat can change subsequent grid references.
+
 The compiler returns diagnostics as data. It **never** halts on a message box and never aborts on
 an unknown embellishment.
 
@@ -422,10 +436,13 @@ annotation = {
 
 ---
 
+
+
 ## 10. Stage registry and ordering
 
 `tune_compile` and `run_build` are each an **ordered list of stages**. A deferred feature is a
 no-op stage. This is what makes §4.2's simplifications and the timing map free to defer.
+
 
 ### tune_compile
 1. `parse_abc` — tokenise, validate, diagnostics

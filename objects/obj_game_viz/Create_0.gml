@@ -13,7 +13,7 @@ var _scoring_compare_offset_ms = (is_struct(_prev_timeline_cfg) && variable_stru
 // Timeline config
 global.timeline_cfg = {
     enabled: true,
-    now_ratio: 0.33,            // 1/3 from left
+    now_ratio: 1 / 3,           // Matches the 1:2 behind/ahead time window
     measures_ahead: 2.0,        // planned
     measures_behind: 1.0,       // played
     show_countin: true,

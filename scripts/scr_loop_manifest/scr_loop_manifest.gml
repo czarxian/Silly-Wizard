@@ -171,33 +171,62 @@ function loop_build_manifest(_start_ref, _end_ref, _options) {
         }
     }
 
-    // Build minimal manifest spans from ownership map for downstream consumers.
+    // Structural identity comes only from the cached canonical structural table. The
+    // half-open runtime window still controls event inclusion and cleanup timing.
     var spans = [];
-    if (is_undefined(scr_button_build_measure_nav_map_for_ownership) == false) {
-        var nav_map = scr_button_build_measure_nav_map_for_ownership(window_events);
-        var entries = (is_struct(nav_map)
-            && variable_struct_exists(nav_map, "entries")
-            && is_array(variable_struct_get(nav_map, "entries")))
-            ? variable_struct_get(nav_map, "entries")
-            : [];
-        for (var si = 0; si < array_length(entries); si++) {
-            var e = entries[si];
-            if (!is_struct(e)) continue;
-            var ss = max(start_ms, real(e[$ "start_ms"] ?? -1));
-            var se = min(end_ms, real(e[$ "end_ms"] ?? ss));
+    var structural_starts = [];
+    if (variable_global_exists("timeline_state") && is_struct(global.timeline_state)
+        && variable_struct_exists(global.timeline_state, "structural_measure_starts")) {
+        structural_starts = global.timeline_state.structural_measure_starts;
+    }
+    if (is_array(structural_starts) && array_length(structural_starts) > 0) {
+        var start_seq = -1;
+        var end_seq = -1;
+        for (var ref_index = 0; ref_index < array_length(structural_starts); ref_index++) {
+            var ref_row = structural_starts[ref_index];
+            if (!is_struct(ref_row)) continue;
+            var ref_part = max(1, floor(real(ref_row[$ "p"] ?? 1)));
+            var ref_measure = floor(real(ref_row[$ "m"] ?? -1));
+            if (is_struct(_start_ref)
+                && ref_part == max(1, floor(real(_start_ref[$ "part"] ?? 1)))
+                && ref_measure == floor(real(_start_ref[$ "measure"] ?? -1))) {
+                start_seq = floor(real(ref_row[$ "seq"] ?? ref_index));
+            }
+            if (is_struct(_end_ref)
+                && ref_part == max(1, floor(real(_end_ref[$ "part"] ?? 1)))
+                && ref_measure == floor(real(_end_ref[$ "measure"] ?? -1))) {
+                end_seq = floor(real(ref_row[$ "seq"] ?? ref_index));
+            }
+        }
+        if (start_seq < 0) start_seq = 0;
+        if (end_seq < start_seq) end_seq = array_length(structural_starts) - 1;
+
+        for (var span_index = 0; span_index < array_length(structural_starts); span_index++) {
+            var span_row = structural_starts[span_index];
+            if (!is_struct(span_row)) continue;
+            var span_seq = floor(real(span_row[$ "seq"] ?? span_index));
+            if (span_seq < start_seq || span_seq > end_seq) continue;
+            var span_start = real(span_row[$ "t"] ?? -1);
+            var span_end = (span_index + 1 < array_length(structural_starts))
+                ? real(structural_starts[span_index + 1][$ "t"] ?? span_start)
+                : end_ms;
+            var ss = max(start_ms, span_start);
+            var se = min(end_ms, span_end);
             if (ss < 0 || se <= ss + 0.001) continue;
-            var sm = floor(real(e[$ "measure"] ?? -1));
-            var sp = max(1, floor(real(e[$ "part"] ?? 1)));
-            var key = string(sp) + ":" + string(sm) + ":" + string(si);
+            var sm = floor(real(span_row[$ "m"] ?? -1));
+            var sp = max(1, floor(real(span_row[$ "p"] ?? 1)));
+            var key = string(sp) + ":" + string(sm) + ":" + string(span_seq);
             array_push(spans, {
                 start_ms: ss,
                 end_ms: se,
                 part: sp,
                 measure: sm,
-                nav_idx: si,
-                owner_nav_idx: si,
-                seq_hint: si,
-                measure_ref_key: key
+                nav_idx: span_seq,
+                owner_nav_idx: span_seq,
+                seq_hint: span_seq,
+                canonical_seq: span_seq,
+                measure_ref_key: key,
+                source: "canonical_structural_starts"
             });
         }
     }

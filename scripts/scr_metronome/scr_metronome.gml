@@ -319,8 +319,8 @@ function metronome_normalize_time_sig(_time_sig) {
 /// @objects none
 /// @callers metronome_generate_events, metronome_generate_countin_events
 
-function metronome_get_effective_quarter_bpm(_bpm, _time_sig) {
-    return timing_get_effective_quarter_bpm(_bpm, _time_sig);
+function metronome_get_effective_quarter_bpm(_bpm, _time_sig, _beat_unit_fraction = 0) {
+    return timing_get_effective_quarter_bpm_from_beat_unit(_bpm, _beat_unit_fraction, _time_sig);
 }
 
 /// @function metronome_generate_events(_tune, _settings)
@@ -406,7 +406,9 @@ function metronome_generate_events(_tune, _settings) {
     }
     
     // Calculate ms_per_quarter from effective quarter BPM
-    var effective_quarter_bpm = metronome_get_effective_quarter_bpm(bpm, time_sig);
+    var effective_quarter_bpm = metronome_get_effective_quarter_bpm(bpm, time_sig,
+        is_struct(meta) && variable_struct_exists(meta, "tempo_beat_unit_fraction")
+            ? real(variable_struct_get(meta, "tempo_beat_unit_fraction")) : 0);
     var ms_per_quarter = 60000 / effective_quarter_bpm;
     
     // BPM-based timing calculated
@@ -495,12 +497,15 @@ function metronome_generate_events(_tune, _settings) {
 
     // Prefer explicit beat markers from preprocessing.
     // This preserves pickup alignment, so accents follow the real beat phase.
+    // run_build tags beat 1 of every measure as marker_type "bar" (not "beat"), so both
+    // must be accepted here or the downbeat/emphasis click is silently dropped every measure.
     var beat_markers = [];
     for (var i = 0; i < array_length(preprocessed); i++) {
         var ev = preprocessed[i];
         if (!is_struct(ev)) continue;
         if ((ev.type ?? "") != "marker") continue;
-        if ((ev.marker_type ?? "") != "beat") continue;
+        var _marker_kind = string(ev.marker_type ?? "");
+        if (_marker_kind != "beat" && _marker_kind != "bar") continue;
         if (real(ev.measure ?? 0) < 1) continue;
         array_push(beat_markers, ev);
     }
@@ -948,7 +953,9 @@ function metronome_generate_countin_events(_tune, _settings, _count_in_measures)
     var tempo_str = is_struct(meta) && variable_struct_exists(meta, "tempo_default") ? string(variable_struct_get(meta, "tempo_default")) : "";
     var bpm = (string_length(tempo_str) > 0) ? real(tempo_str) : 120;
     if (!is_undefined(bpm_override)) bpm = real(bpm_override);
-    var effective_quarter_bpm = metronome_get_effective_quarter_bpm(bpm, time_sig);
+    var effective_quarter_bpm = metronome_get_effective_quarter_bpm(bpm, time_sig,
+        is_struct(meta) && variable_struct_exists(meta, "tempo_beat_unit_fraction")
+            ? real(variable_struct_get(meta, "tempo_beat_unit_fraction")) : 0);
     var ms_per_quarter = 60000 / effective_quarter_bpm;
 	
     // Get pattern for this mode/time signature
