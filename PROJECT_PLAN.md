@@ -1,3 +1,11 @@
+## Repository Baseline (2026-11-30)
+
+- `main` is the authoritative development branch. Baseline: `eaab2b51edb97318c82c308d62c8435163a21e9c` (`Establish canonical tune pipeline and Tune Workbench baseline`), runtime-validated in GameMaker after the repository migration. At establishment, local `main` and `origin/main` matched this commit.
+- `coderabbitreview` is an obsolete historical branch retained temporarily for safety; do not use it for development.
+- Normally: bounded change -> GameMaker runtime validation where applicable -> commit -> push to `main`.
+- Deferred filesystem/path validation: the IDE built-in-tune root in `scr_paths.gml` is hard-coded to one checkout and needs a dedicated portability task; it was not changed during baseline cleanup.
+- Do not perform environmental probes or download/install tools without prior approval. Propose the need, alternatives, scope and project-plan impact and obtain approval before adding native code, DLLs/extensions, external tooling or non-GameMaker infrastructure.
+
 🎯 Vision (End State)
 **1. Purpose — Why this exists**
 This project is a music‑training tool designed to give bagpipers objective, data‑driven feedback on timing, embellishment execution, and overall musical accuracy. Traditional practice relies heavily on subjective listening and instructor feedback; this tool provides measurable, repeatable analysis similar to rhythm‑game systems, but grounded in real bagpipe technique and musical structure. The goal is to help pipers improve faster, practice more effectively, and understand their playing with unprecedented clarity.
