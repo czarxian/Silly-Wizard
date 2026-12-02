@@ -38,7 +38,7 @@
   "isEcma":false,
   "LibraryEmitters":[],
   "MetaData":{
-    "IDEVersion":"2026.0.0.16",
+    "IDEVersion":"2026.1.1.34",
   },
   "name":"Silly-Wizard",
   "resources":[
@@ -102,9 +102,11 @@
     {"id":{"name":"spr_button_check","path":"sprites/spr_button_check/spr_button_check.yy",},},
     {"id":{"name":"spr_button_long","path":"sprites/spr_button_long/spr_button_long.yy",},},
     {"id":{"name":"spr_button_minus","path":"sprites/spr_button_minus/spr_button_minus.yy",},},
+    {"id":{"name":"spr_button_play","path":"sprites/spr_button_play/spr_button_play.yy",},},
     {"id":{"name":"spr_button_plus","path":"sprites/spr_button_plus/spr_button_plus.yy",},},
     {"id":{"name":"spr_button_round","path":"sprites/spr_button_round/spr_button_round.yy",},},
     {"id":{"name":"spr_button_settings","path":"sprites/spr_button_settings/spr_button_settings.yy",},},
+    {"id":{"name":"spr_button_stop","path":"sprites/spr_button_stop/spr_button_stop.yy",},},
     {"id":{"name":"spr_cell_content","path":"sprites/spr_cell_content/spr_cell_content.yy",},},
     {"id":{"name":"spr_cell_dark","path":"sprites/spr_cell_dark/spr_cell_dark.yy",},},
     {"id":{"name":"spr_cell","path":"sprites/spr_cell/spr_cell.yy",},},

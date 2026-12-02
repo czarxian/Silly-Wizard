@@ -1744,7 +1744,7 @@ function scr_tune_picker_cycle_filter_option(_state_name, _options_name, _delta)
 }
 
 /// @function scr_tune_workbench_candidate_entry(_candidate)
-/// @description Build candidate part metadata from the same compiled voice keys used by library entries.
+/// @description Build candidate title and part metadata from the compiled candidate.
 /// @param {struct} _candidate Active candidate.
 /// @returns {struct} Candidate detail entry.
 /// @reads compiled candidate events and voice registry
@@ -1765,15 +1765,17 @@ function scr_tune_workbench_candidate_entry(_candidate)
     }
     if (array_length(_channels) == 0) _channels = [2];
     array_sort(_channels, function(a, b) { return real(a) - real(b); });
-    return { title: "Candidate", player_part_channels: _channels };
+    var _title = string(scr_tune_struct_get(_compiled, "title", ""));
+    if (string_trim(_title) == "") _title = string(scr_tune_struct_get(_candidate, "source_name", "Untitled"));
+    return { title: _title, player_part_channels: _channels };
 }
 
 /// @function scr_tune_workbench_refresh_candidate(_picker)
-/// @description Revalidate the session candidate before review or refreshing its manually rendered Score.
+/// @description Revalidate the session candidate before review or Score refresh, invalidating its browser layout on failure.
 /// @param {instance} _picker Tune Workbench picker.
 /// @returns {bool} Whether the same candidate is still valid.
 /// @reads in-memory candidate identity, source and tune artifacts
-/// @writes picker candidate, detail and preview state on validation failure
+/// @writes picker candidate, detail, browser layout and preview state on validation failure
 /// @objects obj_tune_picker (read+write)
 /// @callers scr_tune_workbench_handle_detail_click, scr_tune_workbench_handle_candidate_click, scr_tune_workbench_preview_play
 function scr_tune_workbench_refresh_candidate(_picker)
@@ -1788,6 +1790,7 @@ function scr_tune_workbench_refresh_candidate(_picker)
         scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
         scr_tune_picker_set_instance_var(_picker, "candidate_message",
             string(scr_tune_struct_get(_validated, "message", "Candidate could not be revalidated.")));
+        scr_tune_picker_set_instance_var(_picker, "view_layout", undefined);
         return false;
     }
     scr_tune_picker_set_instance_var(_picker, "candidate_data", _validated);
@@ -1796,7 +1799,7 @@ function scr_tune_workbench_refresh_candidate(_picker)
 }
 
 /// @function scr_tune_workbench_handle_detail_click(_entry, _gui_x, _gui_y)
-/// @description Handle detail tabs, toggles, settings and scrolling; stop audio preview before changing parts or preferences.
+/// @description Handle detail tabs, candidate Overview diagnostics, toggles, settings and scrolling.
 /// @param {struct} _entry Selected tune row or candidate placeholder.
 /// @param {real} _gui_x GUI pointer x.
 /// @param {real} _gui_y GUI pointer y.
@@ -1818,9 +1821,10 @@ function scr_tune_workbench_handle_detail_click(_entry, _gui_x, _gui_y)
     }
 
     var _tab_rects = scr_tune_picker_get_instance_var(_picker, "detail_tab_rects", []);
-    var _tabs = _candidate_active ? ["Diagnostics", "Structure", "Score", "ABC"] : ["Overview", "Structure", "Score", "Rhythm", "ABC"];
+    var _tabs = _candidate_active ? ["Diagnostics", "Structure", "Score", "Rhythm", "ABC"] : ["Overview", "Structure", "Score", "Rhythm", "ABC"];
     for (var _ti = 0; _ti < array_length(_tab_rects); _ti++) {
         if (!scr_tune_picker_rect_contains(_tab_rects[_ti], _gui_x, _gui_y)) continue;
+        if (_candidate_active && _tabs[_ti] == "Rhythm") return true;
         if (_candidate_active && _tabs[_ti] == "Score" && !scr_tune_workbench_refresh_candidate(_picker)) return true;
         scr_tune_picker_set_instance_var(_picker, "detail_tab", _tabs[_ti]);
         scr_tune_picker_set_instance_var(_picker, "detail_scroll_offset", 0);
@@ -1941,7 +1945,7 @@ function scr_tune_picker_cycle_sort_mode(_delta)
 }
 
 /// @function scr_tune_picker_update_canvas_layout()
-/// @description Recompute the canvas bounds, row height, and visible row count for the picker. Stores layout state on the picker instance. Also hides legacy row UI instances.
+/// @description Compute two-row browser and detail bounds, list capacity and candidate browser entry; hide legacy rows.
 /// @returns {bool}  true on success
 /// @reads   none
 /// @writes  none (mutates picker instance: canvas_rect, row_height, view_visible_rows, etc.)
@@ -2168,6 +2172,45 @@ function scr_tune_picker_update_canvas_layout()
         rows_rect      = scr_tune_picker_make_rect(left_list_rect.x1, left_list_rect.y1, scrollbar_rect.x1 - 6, left_list_rect.y2);
         visible_rows   = max(1, floor((rows_rect.h + row_gap) / (row_h + row_gap)));
     }
+    var candidate_rect = undefined;
+    var import_rect = undefined;
+    if (view_mode == "tunes") {
+        var left_x1 = list_rect.x1;
+        var left_x2 = rows_rect.x2 + 20;
+        var browser_w = left_x2 - left_x1;
+        var gap = 4;
+        var usable_w = browser_w - gap * 3;
+        var search_w = floor(usable_w * 0.35);
+        var sort_w_tune = floor(usable_w * 0.23);
+        var sets_w = floor(usable_w * 0.15);
+        search_rect = scr_tune_picker_make_rect(left_x1, controls_y1, left_x1 + search_w, controls_y2);
+        sort_rect = scr_tune_picker_make_rect(search_rect.x2 + gap, controls_y1, search_rect.x2 + gap + sort_w_tune, controls_y2);
+        sets_rect = scr_tune_picker_make_rect(sort_rect.x2 + gap, controls_y1, sort_rect.x2 + gap + sets_w, controls_y2);
+        import_rect = scr_tune_picker_make_rect(sets_rect.x2 + gap, controls_y1, left_x2, controls_y2);
+
+        var group_w = floor((browser_w - gap * 2) / 3);
+        var tune_arrow_w = min(arrow_w, floor(group_w * 0.18));
+        filter_prev_rect = scr_tune_picker_make_rect(left_x1, filter_y1, left_x1 + tune_arrow_w, filter_y2);
+        filter_next_rect = scr_tune_picker_make_rect(left_x1 + group_w - tune_arrow_w, filter_y1, left_x1 + group_w, filter_y2);
+        filter_value_rect = scr_tune_picker_make_rect(filter_prev_rect.x2 + 2, filter_y1, filter_next_rect.x1 - 2, filter_y2);
+        category_rect = scr_tune_picker_make_rect(left_x1 + group_w + gap, filter_y1, left_x1 + group_w * 2 + gap, filter_y2);
+        meter_rect = scr_tune_picker_make_rect(category_rect.x2 + gap, filter_y1, left_x2, filter_y2);
+
+        var list_top = filter_y2 + control_gap;
+        reload_rect = scr_tune_picker_make_rect(left_x2 - 24, list_top, left_x2, list_top + 24);
+        info_rect = scr_tune_picker_make_rect(left_x1, list_top, reload_rect.x1 - 4, list_top + 24);
+        list_top += 28;
+        var candidate = scr_tune_picker_get_instance_var(picker, "candidate_data", {});
+        if (string(scr_tune_struct_get(candidate, "status", "")) == "ready") {
+            candidate_rect = scr_tune_picker_make_rect(left_x1, list_top, left_x2, list_top + row_h);
+            list_top += row_h + row_gap;
+        }
+        scrollbar_rect = scr_tune_picker_make_rect(left_x2 - 14, list_top, left_x2, list_rect.y2);
+        rows_rect = scr_tune_picker_make_rect(left_x1, list_top, scrollbar_rect.x1 - 6, list_rect.y2);
+        visible_rows = max(1, floor((rows_rect.h + row_gap) / (row_h + row_gap)));
+        right_pane_rect = scr_tune_picker_make_rect(right_pane_rect.x1, controls_y1, right_pane_rect.x2, list_rect.y2);
+        control_scale = 0.44;
+    }
     scr_tune_picker_set_instance_var(picker, "view_row_height", row_h);
     scr_tune_picker_set_instance_var(picker, "view_row_gap", row_gap);
     scr_tune_picker_set_instance_var(picker, "view_visible_rows", visible_rows);
@@ -2183,6 +2226,8 @@ function scr_tune_picker_update_canvas_layout()
         sets_rect: sets_rect,
         reload_rect: reload_rect,
         info_rect: info_rect,
+        import_rect: import_rect,
+        candidate_rect: candidate_rect,
         list_rect: list_rect,
         rows_rect: rows_rect,
         scrollbar_rect: scrollbar_rect,
@@ -3093,7 +3138,7 @@ function scr_tune_workbench_preview_step() {
     }
 
     /// @function scr_tune_workbench_draw_details(_entry, _pane, _gui_x, _gui_y)
-    /// @description Draw accepted-tune details or candidate diagnostics, structure, Score and ABC.
+    /// @description Draw selected content with Score and Structure problem diagnostics only; candidate Overview contains diagnostics.
     /// @param {struct} _entry Selected tune library row or candidate placeholder.
     /// @param {struct} _pane Detail-pane rectangle.
     /// @param {real} _gui_x GUI pointer x.
@@ -3116,24 +3161,9 @@ function scr_tune_workbench_preview_step() {
         scr_tune_picker_set_instance_var(_picker, "detail_scroll_up_rect", undefined);
         scr_tune_picker_set_instance_var(_picker, "detail_scroll_down_rect", undefined);
         scr_tune_picker_set_instance_var(_picker, "detail_scroll_track_rect", undefined);
-        if (!is_struct(_entry)) {
-            scr_tune_picker_set_instance_var(_picker, "detail_part_rects", []);
-            scr_tune_picker_set_instance_var(_picker, "detail_pref_rects", []);
-            scr_tune_picker_set_instance_var(_picker, "detail_scroll_max", 0);
-            scr_tune_picker_draw_box(_pane, noone, false, false);
-            draw_set_font(fnt_measure);
-            draw_set_color(c_ltgray);
-            var _empty = "Select a tune to inspect its metadata and artifacts.";
-            var _empty_scale = _normal_small;
-            _empty = scr_tune_picker_fit_text_scaled(_empty, real(_pane.w) - 28, _empty_scale);
-            scr_tune_picker_draw_text_scaled(real(_pane.x1) + 14, real(_pane.y1) + 18, _empty, _empty_scale, _empty_scale);
-            return true;
-        }
-
-        scr_tune_workbench_detail_prepare(_entry);
         scr_tune_picker_draw_box(_pane, noone, false, false);
         var _candidate_active = bool(scr_tune_picker_get_instance_var(_picker, "candidate_active", false));
-        var _tabs = _candidate_active ? ["Diagnostics", "Structure", "Score", "ABC"] : ["Overview", "Structure", "Score", "Rhythm", "ABC"];
+        var _tabs = ["Overview", "Structure", "Score", "Rhythm", "ABC"];
         var _tab_rects = [];
         var _tab_gap = 3;
         var _tab_y1 = real(_pane.y1) + 8;
@@ -3144,13 +3174,25 @@ function scr_tune_workbench_preview_step() {
             var _tx1 = real(_pane.x1) + 10 + (_ti * (_tab_w + _tab_gap));
             var _tab_rect = scr_tune_picker_make_rect(_tx1, _tab_y1, _tx1 + _tab_w, _tab_y2);
             array_push(_tab_rects, _tab_rect);
-            scr_tune_picker_draw_box(_tab_rect, spr_cell_dark, scr_tune_picker_rect_contains(_tab_rect, _gui_x, _gui_y), _active_tab == _tabs[_ti]);
-            scr_tune_picker_draw_center_text(_tab_rect, _tabs[_ti], fnt_button, c_white, 0.44);
+            var _enabled = is_struct(_entry) && !(_candidate_active && _tabs[_ti] == "Rhythm");
+            var _selected = _active_tab == _tabs[_ti] || (_candidate_active && _active_tab == "Diagnostics" && _ti == 0);
+            scr_tune_picker_draw_box(_tab_rect, spr_cell_dark, _enabled && scr_tune_picker_rect_contains(_tab_rect, _gui_x, _gui_y), _selected);
+            scr_tune_picker_draw_center_text(_tab_rect, _tabs[_ti], fnt_button, _enabled ? c_white : c_gray, 0.44);
         }
         scr_tune_picker_set_instance_var(_picker, "detail_tab_rects", _tab_rects);
         draw_set_font(fnt_measure);
 
         var _content = scr_tune_picker_make_rect(real(_pane.x1) + 10, _tab_y2 + 8, real(_pane.x2) - 10, real(_pane.y2) - 10);
+        if (!is_struct(_entry)) {
+            scr_tune_picker_set_instance_var(_picker, "detail_part_rects", []);
+            scr_tune_picker_set_instance_var(_picker, "detail_pref_rects", []);
+            scr_tune_picker_set_instance_var(_picker, "detail_scroll_max", 0);
+            draw_set_color(c_ltgray);
+            var _empty = scr_tune_picker_fit_text_scaled("Select a tune to inspect its metadata and artifacts.", real(_content.w), _normal_small);
+            scr_tune_picker_draw_text_scaled(real(_content.x1), real(_content.y1) + 8, _empty, _normal_small, _normal_small);
+            return true;
+        }
+        scr_tune_workbench_detail_prepare(_entry);
         var _title = scr_tune_picker_get_tune_title(_entry);
         var _detail_x = real(_content.x1);
         var _detail_w = max(1, real(_content.w) - 24);
@@ -3303,6 +3345,18 @@ function scr_tune_workbench_preview_step() {
                 var _unavailable = "Compiled structure is unavailable.";
                 _unavailable = scr_tune_picker_fit_text_scaled(_unavailable, _detail_w, _normal_small);
                 scr_tune_picker_draw_text_scaled(_detail_x, real(_content.y1) + 4, _unavailable, _normal_small, _normal_small);
+                if (_active_tab == "Score") {
+                    var _unavailable_score_error = string(scr_tune_picker_get_instance_var(_picker, "detail_score_error", ""));
+                    if (_unavailable_score_error != "") {
+                        draw_set_color(c_red);
+                        var _error_rows = scr_tune_workbench_wrap_line(_unavailable_score_error, _detail_w, _normal_small, fnt_measure);
+                        var _error_line_h = ceil(string_height("Ag") * _normal_small) + 3;
+                        for (var _ei = 0; _ei < array_length(_error_rows); _ei++) {
+                            scr_tune_picker_draw_text_scaled(_detail_x, real(_content.y1) + 4 + (_ei + 1) * _error_line_h,
+                                _error_rows[_ei], _normal_small, _normal_small);
+                        }
+                    }
+                }
                 scr_tune_workbench_detail_scissor(_content, false);
             } else {
                 scr_tune_picker_set_instance_var(_picker, "detail_part_rects", []);
@@ -3311,9 +3365,77 @@ function scr_tune_workbench_preview_step() {
                 var _line_model = scr_tune_workbench_build_musical_lines(_prepared_abc, _bars);
                 var _header_y = real(_content.y1) + 2;
                 var _header_line_h = ceil(string_height("Ag") * _normal_small) + 3;
-                var _view_y = _header_y + _header_line_h;
-                if (_active_tab == "Score") _view_y = _header_y + (_header_line_h * 2);
-                if (_active_tab == "Score" && _candidate_active) _view_y += 26;
+                var _view_y = _header_y;
+                var _problems = [];
+                if (bool(_line_model.mapping_problem)) {
+                    array_push(_problems, "ABC line mapping incomplete for " + string(array_length(_bars)) + " written bars.");
+                }
+                if (_active_tab == "Score") {
+                    var _manifest = scr_tune_picker_get_instance_var(_picker, "detail_score_manifest", undefined);
+                    var _sprites = scr_tune_picker_get_instance_var(_picker, "detail_score_sprites", []);
+                    var _images = is_struct(_manifest) ? scr_tune_struct_get(_manifest, "images", undefined) : undefined;
+                    var _loaded_images = 0;
+                    for (var _loaded_i = 0; _loaded_i < array_length(_sprites); _loaded_i++) {
+                        if (sprite_exists(_sprites[_loaded_i])) _loaded_images++;
+                    }
+                    var _image_count = is_array(_images) ? array_length(_images) : -1;
+                    var _score_error = string(scr_tune_picker_get_instance_var(_picker, "detail_score_error", ""));
+                    if (_score_error != "") array_push(_problems, _score_error);
+                    else if (_image_count >= 0 && _loaded_images != _image_count) {
+                        array_push(_problems, "Score assets loaded: " + string(_loaded_images) + "/" + string(_image_count) + ".");
+                    }
+                    var _score_count_mismatch = _image_count < 0 || _image_count != array_length(_bars);
+                    if (_score_count_mismatch) {
+                        array_push(_problems, "WRITTEN MISMATCH: " + string(array_length(_bars)) + " spans / "
+                            + (_image_count >= 0 ? string(_image_count) : "no image list") + " images");
+                    }
+
+                    var _labels_rect = scr_tune_picker_make_rect(
+                        real(_content.x2) - 82, _header_y - 1, real(_content.x2), _header_y + 17
+                    );
+                    scr_tune_picker_set_instance_var(_picker, "detail_score_labels_rect", _labels_rect);
+                    var _labels_on = bool(scr_tune_picker_get_instance_var(_picker, "detail_score_labels", false));
+                    scr_tune_picker_draw_box(_labels_rect, spr_cell_dark,
+                        scr_tune_picker_rect_contains(_labels_rect, _gui_x, _gui_y), _labels_on);
+                    scr_tune_picker_draw_center_text(_labels_rect, _labels_on ? "IDs: On" : "IDs: Off",
+                        fnt_button, c_white, 0.38);
+                    draw_set_font(fnt_measure);
+
+                    _view_y += 22;
+                    if (_candidate_active) {
+                        var _part_y = _header_y;
+                        var _part_prev = scr_tune_picker_make_rect(_detail_x, _part_y, _detail_x + 22, _part_y + 21);
+                        var _part_next = scr_tune_picker_make_rect(_detail_x + 26, _part_y, _detail_x + 48, _part_y + 21);
+                        scr_tune_picker_set_instance_var(_picker, "detail_part_rects", [_part_prev, _part_next]);
+                        scr_tune_picker_draw_box(_part_prev, spr_cell_dark, scr_tune_picker_rect_contains(_part_prev, _gui_x, _gui_y), false);
+                        scr_tune_picker_draw_box(_part_next, spr_cell_dark, scr_tune_picker_rect_contains(_part_next, _gui_x, _gui_y), false);
+                        scr_tune_picker_draw_center_text(_part_prev, "<", fnt_button, c_white, 0.42);
+                        scr_tune_picker_draw_center_text(_part_next, ">", fnt_button, c_white, 0.42);
+                        draw_set_font(fnt_measure);
+                        draw_set_color(c_white);
+                        var _candidate_channel = scr_tune_picker_get_instance_var(_picker, "candidate_part_channel", -1);
+                        var _part_text = "Part: " + scr_tune_picker_get_part_label(_entry, _candidate_channel);
+                        var _voice = voice_registry_entry_for_channel(_candidate_channel);
+                        if (is_struct(_voice)) _part_text += " (" + string(_voice.voice) + ")";
+                        var _shown_voice = is_struct(_manifest) ? string(scr_tune_struct_get(_manifest, "part_voice", "")) : "";
+                        if (_shown_voice != "" && is_struct(_voice) && _shown_voice != string(_voice.voice)) {
+                            array_push(_problems, "Score shows " + _shown_voice + " instead of " + string(_voice.voice) + ".");
+                        }
+                        scr_tune_picker_draw_text_scaled(_detail_x + 54, _part_y + 3,
+                            scr_tune_picker_fit_text_scaled(_part_text, max(1, _labels_rect.x1 - _detail_x - 60), _normal_small), _normal_small, _normal_small);
+                        _view_y = _header_y + max(26, _header_line_h + 3);
+                    }
+                }
+                draw_set_font(fnt_measure);
+                draw_set_color(c_red);
+                for (var _problem_i = 0; _problem_i < array_length(_problems); _problem_i++) {
+                    var _problem_rows = scr_tune_workbench_wrap_line(_problems[_problem_i], _detail_w, _normal_small, fnt_measure);
+                    for (var _problem_row = 0; _problem_row < array_length(_problem_rows); _problem_row++) {
+                        scr_tune_picker_draw_text_scaled(_detail_x, _view_y, _problem_rows[_problem_row], _normal_small, _normal_small);
+                        _view_y += _header_line_h;
+                    }
+                }
+
                 var _viewport = scr_tune_picker_make_rect(_detail_x, _view_y, real(_content.x2) - 20, real(_content.y2) - 2);
                 var _bar_height = 38;
                 var _score_sprites = scr_tune_picker_get_instance_var(_picker, "detail_score_sprites", []);
@@ -3332,75 +3454,6 @@ function scr_tune_workbench_preview_step() {
                 _scroll_offset = real(_line_layout.scroll_offset);
                 scr_tune_picker_set_instance_var(_picker, "detail_scroll_offset", _scroll_offset);
                 scr_tune_picker_set_instance_var(_picker, "detail_scroll_page", _visible_rows);
-
-                var _header_text = "";
-                if (_active_tab == "Structure") {
-                    _header_text = "Written bars: " + string(array_length(_bars))
-                        + " | ABC line mapping: " + (bool(_line_model.mapping_problem) ? "incomplete" : "matched");
-                } else {
-                    var _manifest = scr_tune_picker_get_instance_var(_picker, "detail_score_manifest", undefined);
-                    var _sprites = scr_tune_picker_get_instance_var(_picker, "detail_score_sprites", []);
-                    var _images = is_struct(_manifest) ? scr_tune_struct_get(_manifest, "images", undefined) : undefined;
-                    var _loaded_images = 0;
-                    for (var _loaded_i = 0; _loaded_i < array_length(_sprites); _loaded_i++) {
-                        if (sprite_exists(_sprites[_loaded_i])) _loaded_images++;
-                    }
-                    var _image_count = is_array(_images) ? array_length(_images) : -1;
-                    _header_text = "Assets loaded: " + string(_loaded_images) + "/"
-                        + (_image_count >= 0 ? string(_image_count) : "unavailable");
-                    var _score_error = string(scr_tune_picker_get_instance_var(_picker, "detail_score_error", ""));
-                    if (_candidate_active && _score_error != "") _header_text = _score_error;
-                    var _score_count_mismatch = _image_count < 0 || _image_count != array_length(_bars);
-                    var _score_identity_text = _score_count_mismatch
-                        ? "WRITTEN MISMATCH: " + string(array_length(_bars)) + " spans / "
-                            + (_image_count >= 0 ? string(_image_count) : "no image list") + " images"
-                        : "Written spans / images: " + string(array_length(_bars)) + " / " + string(_image_count);
-
-                    var _labels_rect = scr_tune_picker_make_rect(
-                        real(_content.x2) - 82, _header_y - 1, real(_content.x2), _header_y + 17
-                    );
-                    scr_tune_picker_set_instance_var(_picker, "detail_score_labels_rect", _labels_rect);
-                    var _labels_on = bool(scr_tune_picker_get_instance_var(_picker, "detail_score_labels", false));
-                    scr_tune_picker_draw_box(_labels_rect, spr_cell_dark,
-                        scr_tune_picker_rect_contains(_labels_rect, _gui_x, _gui_y), _labels_on);
-                    scr_tune_picker_draw_center_text(_labels_rect, _labels_on ? "IDs: On" : "IDs: Off",
-                        fnt_button, c_white, 0.38);
-                    draw_set_font(fnt_measure);
-
-                    draw_set_color(c_ltgray);
-                    scr_tune_picker_draw_text_scaled(_detail_x, _header_y,
-                        scr_tune_picker_fit_text_scaled(_header_text, max(1, _detail_w - 88), _normal_small), _normal_small, _normal_small);
-                    draw_set_color(_score_count_mismatch ? c_red : c_ltgray);
-                    scr_tune_picker_draw_text_scaled(_detail_x, _header_y + _header_line_h,
-                        scr_tune_picker_fit_text_scaled(_score_identity_text, max(1, _detail_w - 8), _normal_small), _normal_small, _normal_small);
-                    if (_candidate_active) {
-                        var _part_y = _header_y + _header_line_h * 2;
-                        var _part_prev = scr_tune_picker_make_rect(_detail_x, _part_y, _detail_x + 22, _part_y + 21);
-                        var _part_next = scr_tune_picker_make_rect(_detail_x + 26, _part_y, _detail_x + 48, _part_y + 21);
-                        scr_tune_picker_set_instance_var(_picker, "detail_part_rects", [_part_prev, _part_next]);
-                        scr_tune_picker_draw_box(_part_prev, spr_cell_dark, scr_tune_picker_rect_contains(_part_prev, _gui_x, _gui_y), false);
-                        scr_tune_picker_draw_box(_part_next, spr_cell_dark, scr_tune_picker_rect_contains(_part_next, _gui_x, _gui_y), false);
-                        scr_tune_picker_draw_center_text(_part_prev, "<", fnt_button, c_white, 0.42);
-                        scr_tune_picker_draw_center_text(_part_next, ">", fnt_button, c_white, 0.42);
-                        draw_set_font(fnt_measure);
-                        draw_set_color(c_white);
-                        var _candidate_channel = scr_tune_picker_get_instance_var(_picker, "candidate_part_channel", -1);
-                        var _part_text = "Part: " + scr_tune_picker_get_part_label(_entry, _candidate_channel);
-                        var _voice = voice_registry_entry_for_channel(_candidate_channel);
-                        if (is_struct(_voice)) _part_text += " (" + string(_voice.voice) + ")";
-                        var _shown_voice = is_struct(_manifest) ? string(scr_tune_struct_get(_manifest, "part_voice", "")) : "";
-                        if (_shown_voice != "" && is_struct(_voice) && _shown_voice != string(_voice.voice)) {
-                            _part_text += " - showing " + _shown_voice;
-                        }
-                        scr_tune_picker_draw_text_scaled(_detail_x + 54, _part_y + 3,
-                            scr_tune_picker_fit_text_scaled(_part_text, max(1, _detail_w - 58), _normal_small), _normal_small, _normal_small);
-                    }
-                }
-                if (_active_tab == "Structure") {
-                    draw_set_color(c_ltgray);
-                    scr_tune_picker_draw_text_scaled(_detail_x, _header_y,
-                        scr_tune_picker_fit_text_scaled(_header_text, _detail_w, _normal_small), _normal_small, _normal_small);
-                }
 
                 scr_tune_workbench_detail_scissor(_viewport, true);
                 var _placements = scr_tune_struct_get(_line_layout, "placements", []);
@@ -3700,62 +3753,91 @@ function scr_tune_picker_is_pointer_over_list(_x, _y)
 }
 
 /// @function scr_tune_workbench_draw_pane(_pane, _gui_x, _gui_y)
-/// @description Draw candidate controls, shared Preview Play/Stop controls and the selected inspection pane.
+/// @description Draw the identity and compact preview controls above the selected-view content.
 /// @param {struct} _pane Detail pane bounds.
 /// @param {real} _gui_x Pointer x.
 /// @param {real} _gui_y Pointer y.
 /// @returns {bool} Whether the pane was drawn.
-/// @reads picker candidate, accepted selection and audio_preview
-/// @writes picker detail and preview hit rectangles
+/// @reads picker candidate, accepted selection, preview and status messages
+/// @writes picker detail, preview hit rectangles and transient status presentation
 /// @objects obj_tune_picker
 /// @callers scr_tune_picker_draw_canvas
 function scr_tune_workbench_draw_pane(_pane, _gui_x, _gui_y) {
     var _picker = instance_find(obj_tune_picker, 0);
     if (_picker == noone || !is_struct(_pane)) return false;
     var _active = bool(scr_tune_picker_get_instance_var(_picker, "candidate_active", false));
-    var _width = floor((real(_pane.w) - 6) * 0.5);
-    var _import = scr_tune_picker_make_rect(_pane.x1, _pane.y1, _pane.x1 + _width, _pane.y1 + 28);
-    var _view = scr_tune_picker_make_rect(_pane.x1 + _width + 6, _pane.y1, _pane.x2, _pane.y1 + 28);
-    scr_tune_picker_set_instance_var(_picker, "candidate_import_rect", _import);
-    scr_tune_picker_set_instance_var(_picker, "candidate_view_rect", _view);
-    scr_tune_picker_draw_box(_import, spr_cell_dark, scr_tune_picker_rect_contains(_import, _gui_x, _gui_y), false);
-    scr_tune_picker_draw_box(_view, spr_cell_dark, scr_tune_picker_rect_contains(_view, _gui_x, _gui_y), _active);
-    scr_tune_picker_draw_center_text(_import, "Import ABC", fnt_button, c_white, 0.44);
-    scr_tune_picker_draw_center_text(_view, _active ? "Back to library" : "Review candidate", fnt_button, c_white, 0.44);
-    var _message = string(scr_tune_picker_get_instance_var(_picker, "candidate_message", ""));
-    draw_set_font(fnt_measure);
-    draw_set_color(c_orange);
-    scr_tune_picker_draw_text_scaled(_pane.x1, _pane.y1 + 30,
-        scr_tune_picker_fit_text_scaled(_message, real(_pane.w), 0.75), 0.75, 0.75);
     var _entry = _active
         ? scr_tune_workbench_candidate_entry(scr_tune_picker_get_instance_var(_picker, "candidate_data", {}))
         : scr_tune_picker_get_selected_entry();
     var _playing = _picker.audio_preview.active;
-    var _play = scr_tune_picker_make_rect(_pane.x1, _pane.y1 + 51, _pane.x1 + _width, _pane.y1 + 79);
-    var _stop = scr_tune_picker_make_rect(_pane.x1 + _width + 6, _pane.y1 + 51, _pane.x2, _pane.y1 + 79);
+    var _button_h = 38;
+    var _gap = 4;
+    var _action_w = min(75, floor(real(_pane.w) * 0.14));
+    var _cancel = scr_tune_picker_make_rect(_pane.x2 - _action_w, _pane.y1, _pane.x2, _pane.y1 + _button_h);
+    var _accept = scr_tune_picker_make_rect(_cancel.x1 - _gap - _action_w, _pane.y1, _cancel.x1 - _gap, _pane.y1 + _button_h);
+    var _stop = scr_tune_picker_make_rect(_accept.x1 - _gap - _button_h, _pane.y1, _accept.x1 - _gap, _pane.y1 + _button_h);
+    var _play = scr_tune_picker_make_rect(_stop.x1 - _gap - _button_h, _pane.y1, _stop.x1 - _gap, _pane.y1 + _button_h);
+    var _identity = scr_tune_picker_make_rect(_pane.x1, _pane.y1, _play.x1 - _gap, _pane.y1 + _button_h);
     scr_tune_picker_set_instance_var(_picker, "audio_preview_play_rect", _play);
     scr_tune_picker_set_instance_var(_picker, "audio_preview_stop_rect", _stop);
-    scr_tune_picker_draw_box(_play, spr_cell_dark, !_playing && scr_tune_picker_rect_contains(_play, _gui_x, _gui_y), false);
-    scr_tune_picker_draw_box(_stop, spr_cell_dark, _playing && scr_tune_picker_rect_contains(_stop, _gui_x, _gui_y), false);
-    scr_tune_picker_draw_center_text(_play, "Preview Play", fnt_button, !_playing && is_struct(_entry) ? c_white : c_gray, 0.44);
-    scr_tune_picker_draw_center_text(_stop, "Preview Stop", fnt_button, _playing ? c_white : c_gray, 0.44);
-    var _preview_message = _picker.audio_preview_message;
-    if (_preview_message == "") _preview_message = "Audio: all voices; no count-in or metronome.";
-    draw_set_font(fnt_measure);
-    draw_set_color(c_orange);
-    scr_tune_picker_draw_text_scaled(_pane.x1, _pane.y1 + 81,
-        scr_tune_picker_fit_text_scaled(_preview_message, real(_pane.w), 0.75), 0.75, 0.75);
-    var _detail = scr_tune_picker_make_rect(_pane.x1, _pane.y1 + 105, _pane.x2, _pane.y2);
-    return scr_tune_workbench_draw_details(_entry, _detail, _gui_x, _gui_y);
+    scr_tune_picker_draw_box(_identity, spr_cell_dark, false, false);
+    draw_set_font(fnt_button);
+    var _identity_text = is_struct(_entry) ? ((_active ? "Candidate: " : "") + scr_tune_picker_get_tune_title(_entry)) : "Select a tune";
+    _identity_text = scr_tune_picker_fit_text_scaled(_identity_text, max(1, _identity.w - 12), 0.5);
+    scr_tune_picker_draw_center_text(_identity, _identity_text, fnt_button, c_white, 0.5);
+    var _play_frame = !_playing && is_struct(_entry) ? (scr_tune_picker_rect_contains(_play, _gui_x, _gui_y) ? 2 : 0) : 1;
+    var _stop_frame = _playing ? (scr_tune_picker_rect_contains(_stop, _gui_x, _gui_y) ? 2 : 0) : 1;
+    draw_set_color(c_white);
+    draw_sprite_stretched(spr_button_play, _play_frame, _play.x1, _play.y1, _play.w, _play.h);
+    draw_sprite_stretched(spr_button_stop, _stop_frame, _stop.x1, _stop.y1, _stop.w, _stop.h);
+    scr_tune_picker_draw_box(_accept, spr_cell_dark, false, false);
+    scr_tune_picker_draw_box(_cancel, spr_cell_dark, false, false);
+    scr_tune_picker_draw_center_text(_accept, "Accept", fnt_button, c_gray, 0.40);
+    scr_tune_picker_draw_center_text(_cancel, "Cancel", fnt_button, c_gray, 0.40);
+    var _detail = scr_tune_picker_make_rect(_pane.x1, _pane.y1 + _button_h + 4, _pane.x2, _pane.y2);
+    var _drawn = scr_tune_workbench_draw_details(_entry, _detail, _gui_x, _gui_y);
+    var _candidate_message = string(_picker.candidate_message);
+    var _audio_message = string(_picker.audio_preview_message);
+    if (_audio_message != _picker.workbench_status_audio) {
+        _picker.workbench_status_audio = _audio_message;
+        if (_audio_message != "") {
+            _picker.workbench_status_text = _audio_message;
+            _picker.workbench_status_until = get_timer() + 6000000;
+        }
+    }
+    if (_candidate_message != _picker.workbench_status_candidate) {
+        _picker.workbench_status_candidate = _candidate_message;
+        if (_candidate_message != "") {
+            _picker.workbench_status_text = _candidate_message;
+            _picker.workbench_status_until = get_timer() + 6000000;
+        }
+    }
+    if (_picker.workbench_status_text != "" && get_timer() < _picker.workbench_status_until) {
+        draw_set_font(fnt_measure);
+        var _status_rows = scr_tune_workbench_wrap_line(_picker.workbench_status_text, max(1, _detail.w - 32), 0.75, fnt_measure);
+        var _status_line_h = max(18, ceil(string_height("Ag") * 0.75) + 2);
+        var _status_h = array_length(_status_rows) * _status_line_h + 8;
+        var _status = scr_tune_picker_make_rect(_detail.x1 + 10, max(_detail.y1 + 44, _detail.y2 - _status_h - 8), _detail.x2 - 10, _detail.y2 - 8);
+        scr_tune_picker_draw_box(_status, spr_cell_dark, false, false);
+        draw_set_font(fnt_measure);
+        draw_set_color(c_orange);
+        scr_tune_workbench_detail_scissor(_status, true);
+        for (var _status_i = 0; _status_i < array_length(_status_rows); _status_i++) {
+            scr_tune_picker_draw_text_scaled(_status.x1 + 6, _status.y1 + 4 + _status_i * _status_line_h, _status_rows[_status_i], 0.75, 0.75);
+        }
+        scr_tune_workbench_detail_scissor(_status, false);
+        draw_set_color(c_white);
+    }
+    return _drawn;
 }
 
 /// @function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y)
-/// @description Route Preview Play/Stop and candidate import/review, preserving preview position when the file picker is cancelled.
+/// @description Route compact Preview controls and browser import/candidate selection without changing candidate lifecycle.
 /// @param {real} _gui_x Pointer x.
 /// @param {real} _gui_y Pointer y.
 /// @returns {bool} Whether a control handled the click.
 /// @reads native file selection, candidate artifacts and picker candidate state
-/// @writes candidate selection, picker inspection/preview state and MIDI output
+/// @writes candidate selection, picker layout, inspection/preview and transient status state, and MIDI output
 /// @objects obj_tune_picker
 /// @callers scr_tune_picker_handle_click
 function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
@@ -3763,6 +3845,7 @@ function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
     if (_picker == noone) return false;
     if (scr_tune_picker_rect_contains(_picker.audio_preview_play_rect, _gui_x, _gui_y)) {
         if (!_picker.audio_preview.active) {
+            _picker.workbench_status_audio = "";
             var _entry = _picker.candidate_active
                 ? scr_tune_workbench_candidate_entry(_picker.candidate_data) : scr_tune_picker_get_selected_entry();
             scr_tune_workbench_preview_play(_picker, _entry);
@@ -3779,6 +3862,7 @@ function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
         // The native picker blocks game steps; retain the preview position on cancellation.
         if (_picker.audio_preview.active) _picker.audio_preview.start_ms += (get_timer() - _picker_start_us) * 0.001;
         if (_selection.status == "cancelled") return true;
+        _picker.workbench_status_candidate = "";
         if (_selection.status != "selected") {
             scr_tune_picker_set_instance_var(_picker, "candidate_message",
                 string(scr_tune_struct_get(_selection, "message", "File selection is not supported on this platform.")));
@@ -3789,6 +3873,7 @@ function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
         keyboard_string = "";
         scr_tune_picker_set_instance_var(_picker, "candidate_data", { status: "empty" });
         scr_tune_picker_set_instance_var(_picker, "candidate_active", false);
+        scr_tune_picker_set_instance_var(_picker, "view_layout", undefined);
         scr_tune_picker_set_instance_var(_picker, "candidate_part_channel", -1);
         scr_tune_picker_set_instance_var(_picker, "detail_tab", "Overview");
         scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
@@ -3873,13 +3958,18 @@ function scr_tune_picker_handle_click(_gui_x, _gui_y)
     var layout_visible_rows = floor(real(scr_tune_struct_get(layout, "visible_rows", 1)));
     var view_mode = string(scr_tune_picker_get_instance_var(picker, "view_mode", "tunes"));
 
+    if (view_mode == "tunes") {
+        scr_tune_picker_set_instance_var(picker, "candidate_import_rect", scr_tune_struct_get(layout, "import_rect", undefined));
+        scr_tune_picker_set_instance_var(picker, "candidate_view_rect", scr_tune_struct_get(layout, "candidate_rect", undefined));
+        if (scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y)) return true;
+    }
+
     // --- Sets mode: route right pane clicks first ---
     if (view_mode == "sets" && is_struct(right_pane_rect)) {
         if (scr_set_builder_handle_click_right(_gui_x, _gui_y)) return true;
     } else if (view_mode == "tunes" && is_struct(right_pane_rect)
         && scr_tune_picker_rect_contains(right_pane_rect, _gui_x, _gui_y)) {
         scr_tune_picker_set_instance_var(picker, "detail_scroll_focused", true);
-        if (scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y)) return true;
         var _detail_entry = bool(scr_tune_picker_get_instance_var(picker, "candidate_active", false))
             ? scr_tune_workbench_candidate_entry(scr_tune_picker_get_instance_var(picker, "candidate_data", {}))
             : scr_tune_picker_get_selected_entry();
@@ -4037,7 +4127,7 @@ function scr_tune_picker_handle_click(_gui_x, _gui_y)
 }
 
 /// @function scr_tune_picker_draw_canvas()
-/// @description Draw the browser, set builder, and accepted-tune or candidate inspection pane.
+/// @description Draw the two-row browser, candidate browser entry, set builder and selected inspection pane.
 /// @returns {bool} True when the canvas was drawn.
 /// @reads   global.tune_library, global.tune_selection, global.selected_player_tune_channel, global.player_tune_overrides, picker candidate state
 /// @writes  obj_tune_picker view/detail caches and dynamic score-preview sprites
@@ -4084,6 +4174,8 @@ function scr_tune_picker_draw_canvas()
     var category_rect = scr_tune_struct_get(layout, "category_rect", undefined);
     var meter_rect = scr_tune_struct_get(layout, "meter_rect", undefined);
     var sets_rect = scr_tune_struct_get(layout, "sets_rect", undefined);
+    var import_rect = scr_tune_struct_get(layout, "import_rect", undefined);
+    var candidate_rect = scr_tune_struct_get(layout, "candidate_rect", undefined);
 
     var gui_x = scr_tune_picker_get_mouse_gui_x();
     var gui_y = scr_tune_picker_get_mouse_gui_y();
@@ -4161,6 +4253,8 @@ function scr_tune_picker_draw_canvas()
         sets_info = scr_tune_picker_fit_text_scaled(sets_info, real(scr_tune_struct_get(info_rect, "w", 0)) - 4, info_scale);
         scr_tune_picker_draw_text_scaled(real(scr_tune_struct_get(info_rect, "x1", 0)) + 2, real(scr_tune_struct_get(info_rect, "y1", 0)) + 7, sets_info, info_scale, info_scale);
     } else {
+        scr_tune_picker_draw_box(import_rect, spr_cell_dark, scr_tune_picker_rect_contains(import_rect, gui_x, gui_y), false);
+        scr_tune_picker_draw_center_text(import_rect, "Import ABC", fnt_button, c_white, control_scale);
         // Search and metadata filters are applied to the derived index, never to tune sources at draw time.
         var search_label = "Search: " + ((search_text == "") ? "click to type" : search_text);
         search_label = scr_tune_picker_fit_text_scaled(search_label, real(search_rect.w) - 16, control_scale);
@@ -4204,6 +4298,15 @@ function scr_tune_picker_draw_canvas()
         draw_set_color(c_ltgray);
         info_text = scr_tune_picker_fit_text_scaled(info_text, real(scr_tune_struct_get(info_rect, "w", 0)) - 4, info_scale);
         scr_tune_picker_draw_text_scaled(real(scr_tune_struct_get(info_rect, "x1", 0)) + 2, real(scr_tune_struct_get(info_rect, "y1", 0)) + 7, info_text, info_scale, info_scale);
+        if (is_struct(candidate_rect)) {
+            var candidate_entry = scr_tune_workbench_candidate_entry(scr_tune_picker_get_instance_var(picker, "candidate_data", {}));
+            scr_tune_picker_draw_box(candidate_rect, noone, scr_tune_picker_rect_contains(candidate_rect, gui_x, gui_y),
+                bool(scr_tune_picker_get_instance_var(picker, "candidate_active", false)));
+            draw_set_font(fnt_setting);
+            var candidate_label = "Candidate: " + scr_tune_picker_get_tune_title(candidate_entry);
+            candidate_label = scr_tune_picker_fit_text_scaled(candidate_label, max(1, candidate_rect.w - 20), title_scale);
+            scr_tune_picker_draw_center_text(candidate_rect, candidate_label, fnt_setting, c_white, title_scale);
+        }
     }
 
     if (total_visible <= 0) {

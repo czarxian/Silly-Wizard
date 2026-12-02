@@ -70,6 +70,10 @@ audio_preview = { active: false, groups: [], group_index: 0, start_ms: 0,
 audio_preview_message = "";
 audio_preview_play_rect = undefined;
 audio_preview_stop_rect = undefined;
+workbench_status_candidate = "";
+workbench_status_audio = "";
+workbench_status_text = "";
+workbench_status_until = 0;
 
 // Set builder state
 view_mode = "tunes";            // "tunes" | "sets"
