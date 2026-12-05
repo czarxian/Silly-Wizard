@@ -289,8 +289,8 @@ function scr_set_load_json(_filename) {
 /// @function scr_set_preprocess_and_build_playback(_count_in_measures)
 /// @description Preprocess every tune in global.active_set, offset timestamps
 ///              so they form one contiguous timeline, and write the result into
-///              global.playback_events.  Also populates global.active_set.segments.
-/// @param _count_in_measures  Metronome count-in beats before the FIRST tune (0 = none)
+///              global.playback_events. Also populates segments with each tune's declared tempo unit.
+/// @param _count_in_measures  Metronome count-in measures before the FIRST tune (0 = none)
 /// @returns bool — true on success
 /// @reads   global.active_set (tunes, set_bpm_percent, set_gracenote_override_ms), global.metronome_mode, global.metronome_pattern_selection, global.metronome_volume
 /// @writes  global.playback_events, global.active_set.segments, global.active_set.active_segment_index, global.active_set.is_loaded, global.active_set.first_bpm, global.active_set.first_meter
@@ -326,7 +326,8 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
                 metronome_volume:   global.metronome_volume
             };
             var ci_events   = metronome_generate_countin_events(first_struct, ci_settings, _count_in_measures);
-            var ci_duration = scr_set_beats_duration_ms(ci_bpm, ci_meter, _count_in_measures * ci_beats_per_measure);
+            var ci_duration = scr_set_beats_duration_ms(ci_bpm, ci_meter, _count_in_measures * ci_beats_per_measure,
+                real(_tm[$ "tempo_beat_unit_fraction"] ?? 0));
             // count-in events start at time=0; offset_ms is 0 here so just append
             scr_set_stamp_empty_run_ref(ci_events, -1);
             scr_set_append_events(all_events, ci_events);
@@ -570,6 +571,7 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
             title:       seg_title,
             bpm:         seg_bpm * seg_bpm_percent,
             meter:       metronome_normalize_time_sig(string(_tm4[$ "meter"] ?? "4/4")),
+            tempo_beat_unit_fraction: real(_tm4[$ "tempo_beat_unit_fraction"] ?? 0),
             score_manifest: _td4[$ "score_manifest"] ?? {},
             score_bars: _set_bars,
             score_units_per_measure: _set_units_per_measure,
@@ -609,7 +611,8 @@ function scr_set_preprocess_and_build_playback(_count_in_measures = 0) {
                         metronome_volume:   global.metronome_volume
                     };
                     var gap_events = metronome_generate_countin_events(next_struct, gap_settings, gap_measures);
-                    var gap_ms     = scr_set_beats_duration_ms(gap_bpm, gap_meter, gap_measures * gap_beats_per_measure);
+                    var gap_ms     = scr_set_beats_duration_ms(gap_bpm, gap_meter, gap_measures * gap_beats_per_measure,
+                        real(_tm3[$ "tempo_beat_unit_fraction"] ?? 0));
                     scr_set_stamp_empty_run_ref(gap_events, -1);
                     scr_set_offset_and_append(all_events, gap_events, offset_ms);
                     offset_ms += gap_ms;
@@ -718,30 +721,46 @@ function scr_playback_context_init() {
     };
 }
 
-/// @function scr_playback_context_build_for_tune(_tune_struct)
-/// @description Populate global.playback_context from a single loaded tune.
+/// @function scr_playback_context_build_for_tune(_tune_struct, _events)
+/// @description Populate playback context from required tune_data/tune_metadata structs and prepared events; filename and descriptive/tempo fields are optional.
 /// @param _tune_struct  The struct returned by scr_tune_load_to_struct, or global.tune
-/// @reads   global.playback_events (bar/beat markers)
+/// @param {array} _events Prepared playback events for this tune, with final timestamps.
+/// @returns {bool} True when built; false with a diagnostic when required inputs are invalid.
+/// @reads   function parameters
 /// @writes  global.playback_context
-/// @callers scr_button_scripts (single-tune play path)
-function scr_playback_context_build_for_tune(_tune_struct) {
-    var meta  = _tune_struct.tune_data.tune_metadata;
-    var title = string(meta[$ "title"] ?? "");
-    var bpm_s = string(meta[$ "tempo_default"] ?? "120");
+/// @objects none
+/// @callers scr_button_scripts (single-tune play path), tune_pipeline_validate_fixtures
+function scr_playback_context_build_for_tune(_tune_struct, _events) {
+    var _tune_data = undefined;
+    if (is_struct(_tune_struct)) {
+        if (variable_struct_exists(_tune_struct, "tune_data")) {
+            _tune_data = variable_struct_get(_tune_struct, "tune_data");
+        }
+    } else if (instance_exists(_tune_struct) && variable_instance_exists(_tune_struct, "tune_data")) {
+        _tune_data = variable_instance_get(_tune_struct, "tune_data");
+    }
+    if (!is_struct(_tune_data) || !variable_struct_exists(_tune_data, "tune_metadata")
+        || !is_struct(variable_struct_get(_tune_data, "tune_metadata")) || !is_array(_events)) {
+        show_debug_message("ERROR: scr_playback_context_build_for_tune requires tune_data/tune_metadata structs and a prepared event array.");
+        return false;
+    }
+    var meta = variable_struct_get(_tune_data, "tune_metadata");
+    var title = string(variable_struct_exists(meta, "title") ? (variable_struct_get(meta, "title") ?? "") : "");
+    var bpm_s = string(variable_struct_exists(meta, "tempo_default") ? (variable_struct_get(meta, "tempo_default") ?? "120") : "120");
     var bpm   = (string_length(bpm_s) > 0) ? real(bpm_s) : 120;
-    var meter = metronome_normalize_time_sig(string(meta[$ "meter"] ?? "4/4"));
+    var meter = metronome_normalize_time_sig(string(variable_struct_exists(meta, "meter") ? (variable_struct_get(meta, "meter") ?? "4/4") : "4/4"));
+    var _filename = string(variable_struct_exists(_tune_data, "filename") ? (variable_struct_get(_tune_data, "filename") ?? "") : "");
+    var _tempo_unit = real(variable_struct_exists(meta, "tempo_beat_unit_fraction")
+        ? (variable_struct_get(meta, "tempo_beat_unit_fraction") ?? 0) : 0);
 
-    // Extract bar/beat marker events from global.playback_events (times already final)
     var bar_events = [];
-    if (variable_global_exists("playback_events") && is_array(global.playback_events)) {
-        var _n = array_length(global.playback_events);
-        for (var _i = 0; _i < _n; _i++) {
-            var _ev = global.playback_events[_i];
-            if (!is_struct(_ev)) continue;
-            if (string(_ev[$ "type"] ?? "") == "marker") {
-                var _mt = string(_ev[$ "marker_type"] ?? "");
-                if (_mt == "bar" || _mt == "beat") array_push(bar_events, _ev);
-            }
+    var _n = array_length(_events);
+    for (var _i = 0; _i < _n; _i++) {
+        var _ev = _events[_i];
+        if (!is_struct(_ev)) continue;
+        if (string(_ev[$ "type"] ?? "") == "marker") {
+            var _mt = string(_ev[$ "marker_type"] ?? "");
+            if (_mt == "bar" || _mt == "beat") array_push(bar_events, _ev);
         }
     }
 
@@ -752,21 +771,25 @@ function scr_playback_context_build_for_tune(_tune_struct) {
         score_override_plan: [],
         segments: [{
             tune_index:  0,
-            filename:    string(_tune_struct.tune_data.filename ?? ""),
+            filename:    _filename,
             title:       title,
             bpm:         bpm,
             meter:       meter,
+            tempo_beat_unit_fraction: _tempo_unit,
             start_ms:    0,
-            end_ms:      scr_set_max_event_time(global.playback_events),
+            end_ms:      scr_set_max_event_time(_events),
             bar_events:  bar_events
         }]
     };
+    return true;
 }
 
 /// @function scr_playback_context_build_for_set()
-/// @description Populate global.playback_context from global.active_set after preprocess.
+/// @description Populate global.playback_context from global.active_set after preprocess, retaining each segment's tempo unit.
+/// @returns {undefined}
 /// @reads   global.active_set.segments, global.active_set.title
 /// @writes  global.playback_context
+/// @objects none
 /// @callers scr_button_scripts (set play path)
 function scr_playback_context_build_for_set() {
     var segs_src = global.active_set.segments;
@@ -800,6 +823,7 @@ function scr_playback_context_build_for_set() {
             title:          s.title,
             bpm:            s.bpm,
             meter:          s.meter,
+            tempo_beat_unit_fraction: real(s[$ "tempo_beat_unit_fraction"] ?? 0),
             score_bars:     s[$ "score_bars"] ?? [],
             start_ms:       s.start_ms,
             content_end_ms: s.content_end_ms,
@@ -1159,7 +1183,7 @@ function scr_set_extend_last_note_off(_events, _extend_ms) {
 }
 
 /// @function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t1_effective_bpm, _t2_entry)
-/// @description Compute Option 2 fallback boundary lead-in when no transition tune is present.
+/// @description Compute Option 2 fallback boundary lead-in using each tune's declared tempo unit when no transition tune is present.
 ///   Case 1: T2 has no pickup → duration_ms = 0 (direct handoff; BPM/meter change on beat 1).
 ///   Case 2: T1 ends mid-measure, T2 has no pickup → hold to complete T1's measure.
 ///   Cases 3 & 4 (unified): T2 has pickup. hold = remaining_in_T1_measure - T2_pickup_ms.
@@ -1178,6 +1202,7 @@ function scr_set_extend_last_note_off(_events, _extend_ms) {
 ///          callers must abort set preprocessing without playing rather than raise a modal error.
 /// @reads   global.active_set.set_bpm_percent
 /// @writes  none
+/// @objects none
 /// @callers scr_set_preprocess_and_build_playback
 function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t1_effective_bpm, _t2_entry) {
     var result = {
@@ -1198,7 +1223,8 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     var t1_meter        = metronome_normalize_time_sig(string(t1_meta[$ "meter"] ?? "4/4"));
     var t1_parts        = string_split(t1_meter, "/");
     var t1_beats_per_meas = (array_length(t1_parts) >= 1) ? real(t1_parts[0]) : 4;
-    var t1_measure_ms   = scr_set_beats_duration_ms(_t1_effective_bpm, t1_meter, t1_beats_per_meas);
+    var t1_measure_ms   = scr_set_beats_duration_ms(_t1_effective_bpm, t1_meter, t1_beats_per_meas,
+        real(t1_meta[$ "tempo_beat_unit_fraction"] ?? 0));
 
     // Compute T1's tune duration (last event time)
     var t1_tune_end_ms  = scr_set_max_event_time(_t1_events);
@@ -1265,7 +1291,8 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     var t2_bpm            = scr_set_entry_bpm(_t2_entry, _t2_struct) * real(global.active_set.set_bpm_percent ?? 1.0);
     var t2_parts          = string_split(t2_meter, "/");
     var t2_beats_per_meas = (array_length(t2_parts) >= 1) ? real(t2_parts[0]) : 4;
-    var t2_measure_ms     = scr_set_beats_duration_ms(t2_bpm, t2_meter, t2_beats_per_meas);
+    var t2_beat_unit = real(t2_meta[$ "tempo_beat_unit_fraction"] ?? 0);
+    var t2_measure_ms     = scr_set_beats_duration_ms(t2_bpm, t2_meter, t2_beats_per_meas, t2_beat_unit);
 
     // ── Cases 3 & 4: T2 has pickup ──
     // Unified formula: hold = (remaining space in T1's last measure) - T2 pickup.
@@ -1284,7 +1311,7 @@ function scr_set_compute_boundary_lead_in(_t1_struct, _t1_events, _t2_struct, _t
     var t2_pickup_beats = (t2_units_per_measure > 0)
         ? (t2_pickup_units * (t2_beats_per_meas / t2_units_per_measure))
         : 0;
-    var t2_pickup_ms = scr_set_beats_duration_ms(t2_bpm, t2_meter, t2_pickup_beats);
+    var t2_pickup_ms = scr_set_beats_duration_ms(t2_bpm, t2_meter, t2_pickup_beats, t2_beat_unit);
 
     // D = R + k*M - P, choose smallest k >= 0 such that D >= 0.
     var c4_hold_ms = c4_remaining_in_t1_measure - t2_pickup_ms;
@@ -1349,13 +1376,22 @@ function scr_set_append_events(_dest, _src) {
     }
 }
 
-/// @function scr_set_beats_duration_ms(_bpm, _meter, _beat_count)
-/// @description Convert a number of beats to milliseconds at the given BPM/meter.
-function scr_set_beats_duration_ms(_bpm, _meter, _beat_count) {
+/// @function scr_set_beats_duration_ms(_bpm, _meter, _beat_count, _beat_unit_fraction)
+/// @description Convert meter-denominator beats to milliseconds using the declared Q: unit, or meter inference when absent.
+/// @param {real} _bpm Displayed BPM, including any set scaling.
+/// @param {string} _meter Time signature.
+/// @param {real} _beat_count Number of meter-denominator beats.
+/// @param {real} _beat_unit_fraction Declared Q: unit as a whole-note fraction, or 0 when absent.
+/// @returns {real} Duration in milliseconds.
+/// @reads function parameters
+/// @writes none
+/// @objects none
+/// @callers scr_set_preprocess_and_build_playback, scr_set_compute_boundary_lead_in, tune_pipeline_validate_fixtures
+function scr_set_beats_duration_ms(_bpm, _meter, _beat_count, _beat_unit_fraction = 0) {
     var norm   = metronome_normalize_time_sig(string(_meter));
     var parts  = string_split(norm, "/");
     var denom  = (array_length(parts) >= 2) ? real(parts[1]) : 4;
-    var qbpm   = metronome_get_effective_quarter_bpm(_bpm, norm);
+    var qbpm   = metronome_get_effective_quarter_bpm(_bpm, norm, _beat_unit_fraction);
     var ms_per_beat = 60000 / qbpm * (4 / denom);
     return ms_per_beat * _beat_count;
 }

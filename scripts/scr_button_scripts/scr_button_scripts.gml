@@ -344,10 +344,12 @@
 	}
 
 	/// @function scr_button_sync_single_tune_settings_segment(_segment)
-	/// @description Mirror a single-tune settings segment into both virtual set storage and playback_context.
+	/// @description Mirror single-tune settings into virtual set storage and playback_context without replacing the loaded tune's tempo unit.
 	/// @param {struct} _segment Segment/settings struct to mirror
+	/// @returns {undefined}
 	/// @reads global.playback_context
 	/// @writes global.current_set, global.current_set_item_index, global.playback_context.mode, global.playback_context.segments
+	/// @objects none
 	/// @callers scr_button_get_active_settings_segment, scr_button_write_setting_to_active_segment, scr_button_resolve_effective_settings
 	function scr_button_sync_single_tune_settings_segment(_segment) {
 		if (!is_struct(_segment)) return;
@@ -357,6 +359,9 @@
 		}
 
 		var seg_copy = scr_button_clone_struct(_segment);
+		if (variable_struct_exists(seg_copy, "tempo_beat_unit_fraction")) {
+			variable_struct_remove(seg_copy, "tempo_beat_unit_fraction");
+		}
 		if (array_length(global.current_set) <= 0) {
 			global.current_set = [seg_copy];
 		} else {
@@ -1982,7 +1987,7 @@
 			// Build playback context so viz/scoring know the active tune
 			var _ctx_tune_struct = { tune_data: tune_data };
 			if (is_struct(tune_data)) {
-				scr_playback_context_build_for_tune(_ctx_tune_struct);
+				scr_playback_context_build_for_tune(_ctx_tune_struct, global.playback_events);
 				var _active_after_ctx = scr_button_get_active_settings_segment(true);
 				if (is_struct(_active_after_ctx)) {
 					scr_button_sync_single_tune_settings_segment(_active_after_ctx);
@@ -2753,16 +2758,60 @@
 		show_debug_message("Metronome volume: " + string(new_volume));
 	}
 
+	/// @function scr_button_change_candidate_preview_setting(_ctx, _key)
+	/// @description Route a Workbench setting button to the active candidate without touching player or gameplay settings.
+	/// @param {instance} _ctx Button instance.
+	/// @param {string} _key Candidate preview setting key.
+	/// @returns {bool} True when the active candidate consumed the action.
+	/// @reads picker candidate and preview settings, button and field values
+	/// @writes candidate preview settings, Workbench field and candidate message
+	/// @objects obj_tune_picker, obj_btn_base, obj_field_base
+	/// @callers scr_tune_bpm_change, scr_gracenote_override_change, scr_swing_mult_change
+	function scr_button_change_candidate_preview_setting(_ctx, _key) {
+		var picker = instance_find(obj_tune_picker, 0);
+		if (picker == noone || !bool(scr_tune_picker_get_instance_var(picker, "candidate_active", false))
+			|| real(scr_button_inst_get(_ctx, "ui_layer_num", -1)) != real(scr_tune_picker_get_instance_var(picker, "ui_layer_num", -2))) {
+			return false;
+		}
+		var candidate = scr_tune_picker_get_instance_var(picker, "candidate_data", {});
+		var settings = scr_tune_picker_get_instance_var(picker, "candidate_preview_settings", undefined);
+		if (!is_struct(settings) || !bool(scr_tune_struct_get(candidate, "ingested", false))
+			|| !bool(scr_tune_struct_get(candidate, "compiled_ok", false))
+			|| bool(scr_tune_struct_get(candidate, "validation_failed", false))) {
+			picker.candidate_message = "Candidate preview settings are unavailable until ingestion succeeds.";
+			return true;
+		}
+		var field = scr_button_inst_get(_ctx, "field_ref", noone);
+		if (!instance_exists(field)) {
+			show_debug_message("[TUNE-WORKBENCH] Candidate preview control has no field.");
+			picker.candidate_message = "Candidate preview control is unavailable; see debug output.";
+			return true;
+		}
+		var value = real(settings[$ _key]);
+		var new_val = clamp(value + real(scr_button_inst_get(_ctx, "button_click_value", 0)),
+			real(scr_button_field_get(field, "field_min_value", 0)),
+			real(scr_button_field_get(field, "field_max_value", value)));
+		settings[$ _key] = new_val;
+		if (_key == "bpm" && new_val != value) settings.bpm_from_fallback = false;
+		scr_button_field_set(field, "field_value", new_val);
+		scr_button_field_set(field, "field_contents", string(new_val));
+		return true;
+	}
+
 	//CASE 17 - Tune BPM
 	/// @function scr_tune_bpm_change(_ctx)
-	/// @description Change the current BPM via +/- field button.
-	/// @reads global.current_set, global.current_set_item_index
-	/// @writes global.current_bpm, global.current_set[idx]
+	/// @description Change candidate preview BPM or the current BPM via +/- field button.
+	/// @param {instance} [_ctx] Button instance.
+	/// @returns {undefined}
+	/// @reads picker candidate settings, field, global.current_set, global.current_set_item_index
+	/// @writes candidate fields/settings or runtime settings and player tune preferences
+	/// @objects obj_tune_picker, obj_field_base
 	/// @callers scr_handle_button_click (button 17)
 	function scr_tune_bpm_change(_ctx = noone) {
 		var ctx = scr_button_get_ctx(_ctx);
 		if (ctx == noone) return;
 		if (script_exists(asset_get_index("gv_is_live_playback")) && gv_is_live_playback()) return;
+		if (scr_button_change_candidate_preview_setting(ctx, "bpm")) return;
 
 		var field = scr_button_inst_get(ctx, "field_ref", noone);
 		if (!instance_exists(field)) return;
@@ -2828,14 +2877,18 @@
 
 	//CASE 19 - Gracenote Override (ms)
 	/// @function scr_gracenote_override_change(_ctx)
-	/// @description Change the gracenote timing override in ms via +/- field button.
-	/// @reads global.current_set, global.current_set_item_index
-	/// @writes global.gracenote_override_ms, global.current_set[idx]
+	/// @description Change candidate preview grace or the gracenote timing override via +/- field button.
+	/// @param {instance} [_ctx] Button instance.
+	/// @returns {undefined}
+	/// @reads picker candidate settings, field, global.current_set, global.current_set_item_index
+	/// @writes candidate fields/settings or runtime settings and player tune preferences
+	/// @objects obj_tune_picker, obj_field_base
 	/// @callers scr_handle_button_click (button 19)
 	function scr_gracenote_override_change(_ctx = noone) {
 		var ctx = scr_button_get_ctx(_ctx);
 		if (ctx == noone) return;
 		if (script_exists(asset_get_index("gv_is_live_playback")) && gv_is_live_playback()) return;
+		if (scr_button_change_candidate_preview_setting(ctx, "gracenote_override_ms")) return;
 
 		var field = scr_button_inst_get(ctx, "field_ref", noone);
 		if (!instance_exists(field)) return;
@@ -2867,14 +2920,18 @@
 
 	//CASE 20 - Swing Multiplier
 	/// @function scr_swing_mult_change(_ctx)
-	/// @description Change the swing multiplier via +/- field button.
-	/// @reads global.current_set, global.current_set_item_index
-	/// @writes global.swing_mult, global.current_set[idx]
+	/// @description Change candidate preview swing or the current swing multiplier via +/- field button.
+	/// @param {instance} [_ctx] Button instance.
+	/// @returns {undefined}
+	/// @reads picker candidate settings, field, global.current_set, global.current_set_item_index
+	/// @writes candidate fields/settings or runtime settings and player tune preferences
+	/// @objects obj_tune_picker, obj_field_base
 	/// @callers scr_handle_button_click (button 20)
 	function scr_swing_mult_change(_ctx = noone) {
 		var ctx = scr_button_get_ctx(_ctx);
 		if (ctx == noone) return;
 		if (script_exists(asset_get_index("gv_is_live_playback")) && gv_is_live_playback()) return;
+		if (scr_button_change_candidate_preview_setting(ctx, "swing_mult")) return;
 
 		var field = scr_button_inst_get(ctx, "field_ref", noone);
 		if (!instance_exists(field)) return;
@@ -3434,7 +3491,7 @@
 		scr_button_prepare_single_tune_playback_events();
 		var _ctx_tune_struct = { tune_data: loaded_tune_data };
 		if (is_struct(loaded_tune_data)) {
-			scr_playback_context_build_for_tune(_ctx_tune_struct);
+			scr_playback_context_build_for_tune(_ctx_tune_struct, global.playback_events);
 		}
 		if (is_undefined(gv_bind_from_loaded_tune) == false) {
 			gv_bind_from_loaded_tune();
@@ -3588,7 +3645,7 @@
 	
 	//CASE 11
 	/// @function scr_button_prepare_single_tune_playback_events()
-	/// @description Rebuild single-tune music with the shared run configuration, initialize structural starts and annotate playback ownership.
+	/// @description Rebuild single-tune music with the shared run configuration and Q:-aware count-in offset, initialize structural starts and annotate playback ownership.
 	/// @returns {bool} true when non-empty events were rebuilt; false when the tune is unavailable or preprocessing fails
 	/// @reads global.tune, global.current_set, global.current_set_item_index, global.current_bpm, global.swing_mult, global.gracenote_override_ms, compiled structure bars
 	/// @writes global.playback_events, global.timeline_state.structural_measure_starts, ownership metadata on planned events
@@ -3662,7 +3719,8 @@
 			var tempo_str = string(scr_button_struct_get(meta, "tempo_default", ""));
 			var bpm_effective = (string_length(tempo_str) > 0) ? real(tempo_str) : 120;
 			if (!is_undefined(bpm_override)) bpm_effective = real(bpm_override);
-			var quarter_bpm_effective = metronome_get_effective_quarter_bpm(bpm_effective, time_sig);
+			var quarter_bpm_effective = metronome_get_effective_quarter_bpm(
+				bpm_effective, time_sig, real(scr_button_struct_get(meta, "tempo_beat_unit_fraction", 0)));
 			var ms_per_quarter = 60000 / quarter_bpm_effective;
 			var beat_unit_ms = ms_per_quarter * (4 / denom);
 			var count_in_ms = count_in_measures * beats_per_measure * beat_unit_ms;
@@ -3762,7 +3820,7 @@
 	}
 
 	/// @function start_play()
-	/// @description Stop Workbench preview, open MIDI devices, start MIDI polling, activate playback_events and bind timeline.
+	/// @description Stop Workbench preview, open MIDI devices, start MIDI polling, activate playback_events and bind the timeline with the active tune's tempo unit.
 	/// @returns {undefined}
 	/// @reads global.tune_picker, global.midi_output_device, global.midi_input_device, global.tune, global.timeline_cfg, global.selected_player_tune_channel, global.playback_events, global.loop_mode_enabled, global.playback_context
 	/// @writes picker preview state, global.selected_player_tune_channel, global.timeline_cfg.tune_channel/player_channels, global.loop_runtime_active, global.loop_runtime_current_iteration, global.playback_events_active
@@ -3860,15 +3918,18 @@
 						&& is_undefined(gv_resolve_loaded_tune_timing) == false) {
 						var _timing_bpm = 120;
 						var _timing_meter = "4/4";
+						var _timing_beat_unit = 0;
 						// Read from playback_context (covers both tune and set modes)
 						var _ctx_seg = scr_playback_context_get_active_segment();
 						if (!is_undefined(_ctx_seg)) {
 							_timing_bpm   = real(_ctx_seg[$ "bpm"]   ?? 120);
 							_timing_meter = string(_ctx_seg[$ "meter"] ?? "4/4");
+							_timing_beat_unit = real(_ctx_seg[$ "tempo_beat_unit_fraction"] ?? 0);
 						} else if (!scr_set_is_active()) {
 							var _timing = gv_resolve_loaded_tune_timing();
 							_timing_bpm   = real(scr_button_struct_get(_timing, "bpm", 120));
 							_timing_meter = string(scr_button_struct_get(_timing, "meter", "4/4"));
+							_timing_beat_unit = real(scr_button_struct_get(_timing, "tempo_beat_unit_fraction", 0));
 						}
 						// In single-tune mode, playback_context.segments[0].bpm holds tempo_default from
 						// the JSON (set at room entry, never updated). Override with global.current_bpm
@@ -3878,7 +3939,12 @@
 							_timing_bpm = real(global.current_bpm);
 							scr_button_bpm_debug_log("[START-PLAY-BPM] overriding stale context bpm: " + string(_timing_bpm_old) + " -> " + string(_timing_bpm));
 						}
-						gv_bind_timeline_on_tune_start(start_events, _timing_bpm, _timing_meter);
+						if (!_start_is_set_mode) {
+							var _single_timing = gv_resolve_loaded_tune_timing();
+							_timing_meter = string(_single_timing[$ "meter"] ?? "4/4");
+							_timing_beat_unit = real(_single_timing[$ "tempo_beat_unit_fraction"] ?? 0);
+						}
+						gv_bind_timeline_on_tune_start(start_events, _timing_bpm, _timing_meter, _timing_beat_unit);
 						// Segment-level nav rebuild is set-only; in single-tune mode (especially loop runtime)
 						// keep the bind-time nav map derived from active playback events.
 						var _pc_is_set = variable_global_exists("playback_context")

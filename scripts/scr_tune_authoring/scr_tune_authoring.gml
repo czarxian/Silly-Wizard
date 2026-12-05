@@ -38,7 +38,7 @@ function tune_candidate_read_source(_path) {
 /// @reads selected file
 /// @writes candidate source
 /// @objects none
-/// @callers tune_candidate_import
+/// @callers tune_candidate_import, tune_candidate_copy_score_tree, tune_candidate_publish
 function tune_candidate_copy_verified(_source, _destination) {
 	if (!file_exists(_source) || file_exists(_destination)) return false;
 	file_copy(_source, _destination);
@@ -102,7 +102,7 @@ function tune_candidate_next_slot(_root) {
 /// @reads candidate source and tune artifacts
 /// @writes candidate inspection fields on _record
 /// @objects none
-/// @callers tune_candidate_import, scr_tune_workbench_refresh_candidate
+/// @callers tune_candidate_import, tune_candidate_publish, scr_tune_workbench_refresh_candidate
 function tune_candidate_load(_record) {
 	if (!is_struct(_record) || !variable_struct_exists(_record, "revision")
 		|| !is_real(_record.revision) || _record.revision < 1 || floor(_record.revision) != _record.revision) {
@@ -179,6 +179,23 @@ function tune_candidate_load(_record) {
 	return _record;
 }
 
+/// @function tune_candidate_import_failure(_revision, _message)
+/// @description Discard a failed import's slot and report a cleanup failure explicitly.
+/// @param {real} _revision Allocated candidate slot.
+/// @param {string} _message Import failure.
+/// @returns {struct} Import failure and optional cleanup warning.
+/// @reads candidate slot
+/// @writes candidate slot and debug output
+/// @objects none
+/// @callers tune_candidate_import
+function tune_candidate_import_failure(_revision, _message) {
+	if (!tune_candidate_discard(_revision)) {
+		show_debug_message("[TUNE-WORKBENCH] Could not remove failed candidate: " + tune_candidate_slot_dir(_revision));
+		return { ok: false, message: _message + " Candidate cleanup failed; see debug output." };
+	}
+	return { ok: false, message: _message };
+}
+
 /// @function tune_candidate_import(_source_path)
 /// @description Ingest one ABC in a new isolated directory and return its session-only candidate.
 /// @param {string} _source_path Selected external ABC.
@@ -200,13 +217,13 @@ function tune_candidate_import(_source_path) {
 	var _tune_dir = _dir + "tune/";
 	if (!scr_path_ensure_parent_dir(_tune_dir + "raw.abc")
 		|| !tune_candidate_copy_verified(_source_path, _tune_dir + "raw.abc")) {
-		return { ok: false, message: "Could not copy and verify the selected file." };
+		return tune_candidate_import_failure(_revision, "Could not copy and verify the selected file.");
 	}
 	var _source_hash = tune_candidate_source_hash(_tune_dir + "raw.abc");
-	if (_source_hash == "") return { ok: false, message: "Could not hash the candidate source." };
+	if (_source_hash == "") return tune_candidate_import_failure(_revision, "Could not hash the candidate source.");
 	var _source = tune_candidate_read_source(_tune_dir + "raw.abc");
 	if (!_source.ok || _source_hash != tune_candidate_source_hash(_tune_dir + "raw.abc")) {
-		return { ok: false, message: "Could not read a stable candidate source." };
+		return tune_candidate_import_failure(_revision, "Could not read a stable candidate source.");
 	}
 	var _diag = tune_diagnostics_create();
 	var _lines = string_split(string_replace_all(_source.text, "\r", ""), "\n");
@@ -236,7 +253,7 @@ function tune_candidate_import(_source_path) {
 			var _result = tune_author_create_from_abc(tune_shadow_read_text(_tune_dir + "raw.abc"),
 				_uid, _tune_dir, true, _diag);
 			if (_result[$ "write_failed"]) {
-				return { ok: false, message: "Candidate artifacts could not be written; see debug output." };
+				return tune_candidate_import_failure(_revision, "Candidate artifacts could not be written; see debug output.");
 			}
 			_compiled = is_struct(_result[$ "compiled"]) ? _result[$ "compiled"] : {};
 			_compiled_ok = bool(_result[$ "compiled_ok"]);
@@ -244,7 +261,7 @@ function tune_candidate_import(_source_path) {
 			_diag = _result[$ "diagnostics"];
 		} catch (_error) {
 			show_debug_message("[TUNE-WORKBENCH] Candidate ingestion failed: " + string(_error));
-			return { ok: false, message: "Candidate ingestion failed; see debug output." };
+			return tune_candidate_import_failure(_revision, "Candidate ingestion failed; see debug output.");
 		}
 	}
 	var _record = {
@@ -261,20 +278,230 @@ function tune_candidate_import(_source_path) {
 		_record[$ "prepared_hash"] = tune_candidate_source_hash(_tune_dir + "prepared.abc");
 		_record[$ "manifest_hash"] = tune_candidate_source_hash(_tune_dir + "tune.meta.json");
 		if (_record.compiled_hash == "" || _record.prepared_hash == "" || _record.manifest_hash == "") {
-			return { ok: false, message: "Could not verify candidate artifact identity." };
+			return tune_candidate_import_failure(_revision, "Could not verify candidate artifact identity.");
 		}
 	} else {
 		_record[$ "compiled"] = _compiled;
 	}
 	if (_source_hash != tune_candidate_source_hash(_tune_dir + "raw.abc")) {
-		return { ok: false, message: "Candidate source changed during compilation." };
+		return tune_candidate_import_failure(_revision, "Candidate source changed during compilation.");
 	}
 	var _candidate = tune_candidate_load(_record);
 	if (_candidate.status != "ready") {
-		return { ok: false, message: _candidate.message };
+		return tune_candidate_import_failure(_revision, _candidate.message);
 	}
 	return { ok: true, candidate: _candidate,
 		message: _ingested ? "Candidate ingested for review." : "Candidate has ingestion errors; review diagnostics." };
+}
+
+/// @function tune_candidate_slot_dir(_revision)
+/// @description Resolve only a numbered candidate slot under the writable candidate root.
+/// @param {real} _revision Candidate slot number.
+/// @returns {string} Candidate directory or an empty string for invalid identity.
+/// @reads scr_path("data")
+/// @writes none
+/// @objects none
+/// @callers tune_candidate_discard, tune_candidate_publish
+function tune_candidate_slot_dir(_revision) {
+	if (!is_real(_revision) || is_nan(_revision) || is_infinity(_revision)
+		|| _revision < 1 || floor(_revision) != _revision) return "";
+	return scr_path("data") + "tune_candidates/candidate_" + string(_revision) + "/";
+}
+
+/// @function tune_candidate_remove_tree(_dir)
+/// @description Remove the contents of an already resolved candidate slot, then its directory.
+/// @param {string} _dir Candidate directory or descendant ending with '/'.
+/// @returns {bool} Whether the directory no longer exists.
+/// @reads candidate files and directories
+/// @writes candidate files and directories
+/// @objects none
+/// @callers tune_candidate_discard, tune_candidate_remove_tree
+function tune_candidate_remove_tree(_dir) {
+	if (!directory_exists(_dir)) return !file_exists(_dir);
+	var _dirs = [];
+	var _files = [];
+	var _name = file_find_first(_dir + "*", fa_directory | fa_hidden | fa_sysfile | fa_readonly | fa_archive);
+	while (_name != "") {
+		if (_name != "." && _name != "..") {
+			if (directory_exists(_dir + _name)) array_push(_dirs, _name);
+			else array_push(_files, _name);
+		}
+		_name = file_find_next();
+	}
+	file_find_close();
+	var _ok = true;
+	for (var _i = 0; _i < array_length(_files); _i++) {
+		if (!file_delete(_dir + _files[_i])) _ok = false;
+	}
+	for (var _j = 0; _j < array_length(_dirs); _j++) {
+		if (!tune_candidate_remove_tree(_dir + _dirs[_j] + "/")) _ok = false;
+	}
+	if (_ok) directory_destroy(_dir);
+	return _ok && !directory_exists(_dir);
+}
+
+/// @function tune_candidate_discard(_revision)
+/// @description Delete one known candidate slot without touching the external source.
+/// @param {real} _revision Candidate slot number.
+/// @returns {bool} Whether the slot is absent.
+/// @reads scr_path("data"), candidate files
+/// @writes candidate slot files and directories
+/// @objects none
+/// @callers Tune Workbench
+function tune_candidate_discard(_revision) {
+	var _dir = tune_candidate_slot_dir(_revision);
+	if (_dir == "") return false;
+	try {
+		return tune_candidate_remove_tree(_dir);
+	} catch (_error) {
+		show_debug_message("[TUNE-WORKBENCH] Candidate cleanup failed in " + _dir + ": " + string(_error));
+		return false;
+	}
+}
+
+/// @function tune_candidate_copy_score_tree(_source, _destination)
+/// @description Copy score assets byte-for-byte, excluding the candidate-specific render batch.
+/// @param {string} _source Candidate score directory ending with '/'.
+/// @param {string} _destination New workspace score directory ending with '/'.
+/// @returns {bool} Whether all enumerated assets were copied and verified.
+/// @reads candidate score files
+/// @writes new workspace score files
+/// @objects none
+/// @callers tune_candidate_publish, tune_candidate_copy_score_tree
+function tune_candidate_copy_score_tree(_source, _destination) {
+	if (!directory_exists(_source) || !scr_path_ensure_parent_dir(_destination + ".keep")) return false;
+	var _dirs = [];
+	var _files = [];
+	var _name = file_find_first(_source + "*", fa_directory | fa_hidden | fa_sysfile | fa_readonly | fa_archive);
+	while (_name != "") {
+		if (_name != "." && _name != "..") {
+			if (directory_exists(_source + _name)) array_push(_dirs, _name);
+			else if (string_lower(_name) != "render_score_images.bat") array_push(_files, _name);
+		}
+		_name = file_find_next();
+	}
+	file_find_close();
+	for (var _i = 0; _i < array_length(_files); _i++) {
+		if (!tune_candidate_copy_verified(_source + _files[_i], _destination + _files[_i])) return false;
+	}
+	for (var _j = 0; _j < array_length(_dirs); _j++) {
+		if (!tune_candidate_copy_score_tree(_source + _dirs[_j] + "/", _destination + _dirs[_j] + "/")) return false;
+	}
+	return true;
+}
+
+/// @function tune_candidate_check_identity(_uid)
+/// @description Check workspace and built-in manifests for identity, reporting an unavailable root.
+/// @param {string} _uid Candidate manifest identity.
+/// @returns {struct} Status and user-facing message.
+/// @reads workspace and built-in manifests
+/// @writes debug output on unavailable roots or invalid manifests
+/// @objects none
+/// @callers tune_candidate_publish
+function tune_candidate_check_identity(_uid) {
+	var _roots = [scr_path("tunes"), scr_path("tunes_builtin")];
+	var _target = string_lower(string_trim(string(_uid)));
+	if (_target == "") return { ok: false, message: "Candidate identity is empty." };
+	for (var _r = 0; _r < array_length(_roots); _r++) {
+		var _root = _roots[_r];
+		if (_root == "" || !directory_exists(_root)) {
+			var _library_name = (_r == 0) ? "workspace" : "built-in";
+			var _message = "Cannot check " + _library_name + " library; see Output for path.";
+			show_debug_message("[TUNE-WORKBENCH] Cannot check tune identities: " + _library_name + " library directory is unavailable: " + _root);
+			return { ok: false, message: _message };
+		}
+		var _manifests = scr_tune_scan_dir(_root);
+		for (var _i = 0; _i < array_length(_manifests); _i++) {
+			var _path = _manifests[_i];
+			var _manifest = undefined;
+			try {
+				_manifest = tune_manifest_read(scr_tune_library_get_parent_dir(_path));
+			} catch (_error) {
+				show_debug_message("[TUNE-WORKBENCH] Cannot inspect manifest " + _path + ": " + string(_error));
+			}
+			if (!is_struct(_manifest) || !is_string(_manifest[$ "tune_uid"])
+				|| string_trim(_manifest[$ "tune_uid"]) == "") {
+				show_debug_message("[TUNE-WORKBENCH] Missing or invalid tune identity: " + _path);
+				return { ok: false, message: "Cannot check tune identities: a manifest is invalid; see debug output." };
+			}
+			if (string_lower(string_trim(_manifest[$ "tune_uid"])) == _target) {
+				return { ok: false, message: "A tune with this identity already exists. Cancel and change the ABC title before importing again." };
+			}
+		}
+	}
+	return { ok: true, message: "" };
+}
+
+/// @function tune_candidate_publish(_record)
+/// @description Copy one validated candidate into a new workspace folder, publishing its manifest last.
+/// @param {struct} _record Session candidate identity and artifact hashes.
+/// @returns {struct} Publication status, message and accepted UID on success.
+/// @reads candidate artifacts, workspace and built-in manifests
+/// @writes a new workspace tune folder
+/// @objects none
+/// @callers Tune Workbench
+function tune_candidate_publish(_record) {
+	var _candidate = tune_candidate_load(_record);
+	if (string(_candidate[$ "status"] ?? "") != "ready") {
+		return { ok: false, message: string(_candidate[$ "message"] ?? "Candidate validation failed.") };
+	}
+	if (!bool(_candidate[$ "ingested"] ?? false) || !bool(_candidate[$ "compiled_ok"] ?? false)) {
+		return { ok: false, message: "Candidate ingestion must succeed before acceptance." };
+	}
+	var _slot = tune_candidate_slot_dir(_candidate.revision);
+	var _source = _slot + "tune/";
+	var _manifest = tune_manifest_read(_source);
+	var _uid = is_struct(_manifest) ? string(_manifest[$ "tune_uid"] ?? "") : "";
+	if (_slot == "" || _uid == "" || tune_author_slug(_uid) != _uid
+		|| _uid == "." || _uid == ".." || string_copy(_uid, string_length(_uid), 1) == ".") {
+		return { ok: false, message: "Candidate identity cannot be used as a workspace folder." };
+	}
+	var _compiled_file = tune_candidate_read_source(_source + "compiled/" + _uid + ".compiled.json");
+	if (!_compiled_file.ok || !tune_candidate_verify_artifacts(_source, _uid, _candidate.compiled,
+		_compiled_file.text, tune_shadow_read_text(_source + "raw.abc"))) {
+		return { ok: false, message: "Candidate artifacts are incomplete or invalid." };
+	}
+	var _collision = tune_candidate_check_identity(_uid);
+	if (!_collision.ok) return _collision;
+	var _workspace = scr_path("tunes");
+	var _destination = _workspace + _uid + "/";
+	if (directory_exists(_destination) || file_exists(_workspace + _uid)) {
+		return { ok: false, message: "The destination tune folder already exists; nothing was overwritten." };
+	}
+	if (!scr_path_ensure_parent_dir(_destination + "compiled/.keep")) {
+		return { ok: false, message: "Could not create the destination tune folder." };
+	}
+	var _files = ["raw.abc", "prepared.abc", _uid + ".score_groups.json",
+		"compiled/" + _uid + ".compiled.json", "compiled/" + _uid + ".structure.json",
+		"compiled/" + _uid + ".beatgrid.json", "compiled/" + _uid + ".events.json",
+		"compiled/" + _uid + ".provenance.json"];
+	for (var _i = 0; _i < array_length(_files); _i++) {
+		if (!tune_candidate_copy_verified(_source + _files[_i], _destination + _files[_i])) {
+			show_debug_message("[TUNE-WORKBENCH] Unpublished destination requires cleanup: " + _destination);
+			return { ok: false, message: "Could not copy tune artifacts. The unpublished destination requires cleanup; see debug output." };
+		}
+	}
+	var _asset_dirs = ["score/", "images/"];
+	for (var _a = 0; _a < array_length(_asset_dirs); _a++) {
+		if (directory_exists(_source + _asset_dirs[_a])
+			&& !tune_candidate_copy_score_tree(_source + _asset_dirs[_a], _destination + _asset_dirs[_a])) {
+			show_debug_message("[TUNE-WORKBENCH] Unpublished destination requires cleanup: " + _destination);
+			return { ok: false, message: "Could not copy tune assets. The unpublished destination requires cleanup; see debug output." };
+		}
+	}
+	var _temp_manifest = _destination + "tune.meta.json.pending";
+	var _final_manifest = _destination + TUNE_MANIFEST_FILENAME;
+	_collision = tune_candidate_check_identity(_uid);
+	if (!_collision.ok) {
+		show_debug_message("[TUNE-WORKBENCH] Unpublished destination requires cleanup: " + _destination);
+		return { ok: false, message: _collision.message + " The unpublished destination requires cleanup; see debug output." };
+	}
+	if (!tune_candidate_copy_verified(_source + TUNE_MANIFEST_FILENAME, _temp_manifest)
+		|| file_exists(_final_manifest) || !file_rename(_temp_manifest, _final_manifest)) {
+		show_debug_message("[TUNE-WORKBENCH] Could not publish manifest in " + _destination);
+		return { ok: false, message: "Could not publish the tune manifest; inspect the destination before retrying." };
+	}
+	return { ok: true, uid: _uid, message: "Tune accepted." };
 }
 
 // Score-image sizing. Ported from ResolveScoreExportImageWidth in the Excel pipeline
@@ -629,7 +856,7 @@ function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefine
 /// @reads candidate tune artifacts
 /// @writes none
 /// @objects none
-/// @callers tune_author_create_from_abc
+/// @callers tune_author_create_from_abc, tune_candidate_publish
 function tune_candidate_verify_artifacts(_dir, _folder, _compiled, _compiled_json, _abc_text) {
 	var _compiled_name = "compiled/" + _folder + ".compiled.json";
 	var _compiled_file = tune_candidate_read_source(_dir + _compiled_name);
@@ -879,10 +1106,10 @@ function tune_pipeline_validate_run_events(_events, _diag) {
 }
 
 /// @function tune_pipeline_validate_fixtures()
-/// @description Validate internal pickup classification and diagnostics, then compile greenfield fixtures twice to check deterministic layers and run output.
+/// @description Validate Q:-aware timing, playback-context event ownership and optional metadata, internal pickups and deterministic greenfield fixture output.
 /// @returns {struct} {total, passed, failed}
-/// @reads tunes_builtin/_pipeline_fixtures/*.abc, global.emb_library
-/// @writes debug output only
+/// @reads tunes_builtin/_pipeline_fixtures/*.abc, global.emb_library, metronome settings, active set and playback context
+/// @writes debug output; temporarily substitutes and restores metronome config, active set, playback context and single-tune settings
 /// @objects none
 /// @callers manual (dev key P)
 function tune_pipeline_validate_fixtures() {
@@ -926,6 +1153,158 @@ function tune_pipeline_validate_fixtures() {
 			_summary.passed += 1;
 		}
 	}
+
+	var _tempo_cases = [
+		{ name: "6/8 quarter", meter: "6/8", q: "1/4=120", body: "A6|B6|]", unit: 0.25, bpm: 120, measure_ms: 1500 },
+		{ name: "2/2 quarter", meter: "2/2", q: "1/4=120", body: "A8|B8|]", unit: 0.25, bpm: 120, measure_ms: 2000 },
+		{ name: "6/8 dotted quarter", meter: "6/8", q: "3/8=120", body: "A6|B6|]", unit: 0.375, bpm: 120, measure_ms: 1000 },
+		{ name: "6/8 summed unit", meter: "6/8", q: "1/4 1/4=120", body: "A6|B6|]", unit: 0.5, bpm: 120, measure_ms: 750 },
+		{ name: "6/8 bare", meter: "6/8", q: "120", body: "A6|B6|]", unit: 0, bpm: 120, measure_ms: 1000 },
+		{ name: "2/2 bare", meter: "2/2", q: "120", body: "A8|B8|]", unit: 0, bpm: 120, measure_ms: 1000 },
+		{ name: "6/8 missing Q", meter: "6/8", q: "", body: "A6|B6|]", unit: 0, bpm: 120, measure_ms: 1000 },
+		{ name: "6/8 quarter override", meter: "6/8", q: "1/4=120", body: "A6|B6|]", unit: 0.25, bpm: 90, measure_ms: 2000, use_override: true }
+	];
+	var _saved_metronome_config = global.METRONOME_CONFIG;
+	global.METRONOME_CONFIG = variable_clone(_saved_metronome_config);
+	global.METRONOME_CONFIG.enabled = true;
+	var _click_mode = -1;
+	for (var _mode_i = 0; _mode_i < array_length(global.metronome_mode_options); _mode_i++) {
+		if (string(global.metronome_mode_options[_mode_i]) == "Click") _click_mode = _mode_i;
+	}
+	for (var _tempo_i = 0; _tempo_i < array_length(_tempo_cases); _tempo_i++) {
+		var _tempo_case = _tempo_cases[_tempo_i];
+		var _q_header = (_tempo_case.q != "") ? "Q:" + _tempo_case.q + "\n" : "";
+		var _tempo_result = tune_compile("X:1\nT:Tempo fixture\nM:" + _tempo_case.meter
+			+ "\nL:1/8\n" + _q_header + "K:HP\n" + _tempo_case.body, {}, "tempo-fixture");
+		var _tempo_pass = _tempo_result.ok && _click_mode > 0;
+		var _actual_note = -1;
+		var _actual_bar = -1;
+		var _actual_countin = -1;
+		var _actual_metro = -1;
+		var _set_ms = -1;
+		var _viz_ms = -1;
+		if (_tempo_pass) {
+			var _tempo_compiled = _tempo_result.compiled;
+			var _tempo_unit = real(_tempo_compiled[$ "tempo_beat_unit_fraction"] ?? 0);
+			var _run_bpm = bool(_tempo_case[$ "use_override"] ?? false) ? _tempo_case.bpm : undefined;
+			var _tempo_run = run_build(_tempo_compiled, { bpm: _run_bpm, pointing_id: "written" });
+			var _tempo_meta = { meter: _tempo_case.meter, tempo_default: 120, tempo_beat_unit_fraction: _tempo_unit };
+			var _tempo_tune = { tune_data: { tune_metadata: _tempo_meta }, events: _tempo_run };
+			var _tempo_settings = { bpm: _tempo_case.bpm, metronome_mode: _click_mode,
+				metronome_pattern: 0, metronome_volume: 100 };
+			var _countin = metronome_generate_countin_events(_tempo_tune, _tempo_settings, 2);
+			var _metro = metronome_generate_events(_tempo_tune, _tempo_settings);
+			for (var _ri = 0; _ri < array_length(_tempo_run); _ri++) {
+				var _re = _tempo_run[_ri];
+				if (string(_re[$ "type"] ?? "") == "note_on" && real(_re[$ "time"] ?? 0) > 0) _actual_note = real(_re[$ "time"]);
+				if (string(_re[$ "marker_type"] ?? "") == "bar" && real(_re[$ "time"] ?? 0) > 0) _actual_bar = real(_re[$ "time"]);
+			}
+			for (var _ci = 0; _ci < array_length(_countin); _ci++) {
+				var _ce = _countin[_ci];
+				if (string(_ce[$ "marker_type"] ?? "") == "countin_beat"
+					&& real(_ce[$ "measure"] ?? 0) == -1 && real(_ce[$ "beat"] ?? 0) == 1
+					&& real(_ce[$ "beat_fraction"] ?? 0) == 0) _actual_countin = real(_ce[$ "time"]);
+			}
+			for (var _mi = 0; _mi < array_length(_metro); _mi++) {
+				var _me = _metro[_mi];
+				if (string(_me[$ "marker_type"] ?? "") == "beat"
+					&& abs(real(_me[$ "time"] ?? 0) - _tempo_case.measure_ms) < 0.01) _actual_metro = real(_me[$ "time"]);
+			}
+			var _meter_parts = string_split(_tempo_case.meter, "/");
+			var _num = real(_meter_parts[0]);
+			var _den = real(_meter_parts[1]);
+			_set_ms = scr_set_beats_duration_ms(_tempo_case.bpm, _tempo_case.meter, _num, _tempo_unit);
+			_viz_ms = gv_measure_ms(_tempo_case.bpm, _num, _den, _tempo_unit);
+			_tempo_pass = abs(_tempo_unit - _tempo_case.unit) < 0.0001
+				&& abs(_actual_note - _tempo_case.measure_ms) < 0.01
+				&& abs(_actual_bar - _tempo_case.measure_ms) < 0.01
+				&& abs(_actual_countin - _tempo_case.measure_ms) < 0.01
+				&& abs(_actual_metro - _tempo_case.measure_ms) < 0.01
+				&& abs(_set_ms - _tempo_case.measure_ms) < 0.01
+				&& abs(_viz_ms - _tempo_case.measure_ms) < 0.01;
+		}
+		_summary.total += 1;
+		if (_tempo_pass) _summary.passed += 1; else _summary.failed += 1;
+		show_debug_message("[PIPELINE-TEST] " + (_tempo_pass ? "PASS " : "FAIL ") + "tempo " + _tempo_case.name
+			+ " expected_ms=" + string(_tempo_case.measure_ms) + " note=" + string(_actual_note)
+			+ " bar=" + string(_actual_bar) + " countin=" + string(_actual_countin) + " metro=" + string(_actual_metro)
+			+ " set=" + string(_set_ms) + " viz=" + string(_viz_ms));
+		if (!_tempo_result.ok) tune_diagnostics_log(_tempo_result.diagnostics, "[PIPELINE-TEST] tempo " + _tempo_case.name);
+	}
+	global.METRONOME_CONFIG = _saved_metronome_config;
+
+	var _boundary_t1 = tune_compile("X:1\nT:Tempo boundary 1\nM:6/8\nL:1/8\nQ:1/4=120\nK:HP\nA6|B6|]", {}, "tempo-boundary-1");
+	var _boundary_t2 = tune_compile("X:1\nT:Tempo boundary 2\nM:6/8\nL:1/8\nQ:3/8=120\nK:HP\nA|B6|c5|]", {}, "tempo-boundary-2");
+	var _boundary_pass = _boundary_t1.ok && _boundary_t2.ok;
+	var _context_pass = false;
+	var _optional_context_pass = false;
+	var _boundary_ms = -1;
+	if (_boundary_pass) {
+		var _saved_active_set = global.active_set;
+		var _saved_playback_context = global.playback_context;
+		var _saved_current_set = global.current_set;
+		var _saved_current_set_item_index = global.current_set_item_index;
+		global.active_set = { set_bpm_percent: 0.75 };
+		var _boundary_t1_struct = { tune_data: { compiled: _boundary_t1.compiled,
+			tune_metadata: { meter: "6/8", tempo_default: 120, tempo_beat_unit_fraction: 0.25 } } };
+		var _boundary_t2_struct = { tune_data: { compiled: _boundary_t2.compiled,
+			tune_metadata: { meter: "6/8", tempo_default: 120, tempo_beat_unit_fraction: 0.375 } } };
+		var _boundary_run = run_build(_boundary_t1.compiled, { bpm: 90, pointing_id: "written" });
+		var _boundary = scr_set_compute_boundary_lead_in(_boundary_t1_struct, _boundary_run, _boundary_t2_struct, 90, {});
+		_boundary_ms = real(_boundary[$ "duration_ms"] ?? -1);
+		_boundary_pass = string(_boundary[$ "error"] ?? "") == ""
+			&& abs(_boundary_ms - (2000 - 2000 / 9)) < 0.01;
+
+		_optional_context_pass = scr_playback_context_build_for_tune({ tune_data: { tune_metadata: {} } }, _boundary_run);
+		if (_optional_context_pass) {
+			var _optional_segment = global.playback_context.segments[0];
+			_optional_context_pass = _optional_segment.filename == "" && _optional_segment.title == ""
+				&& _optional_segment.bpm == 120 && _optional_segment.meter == "4/4"
+				&& _optional_segment.tempo_beat_unit_fraction == 0
+				&& abs(_optional_segment.end_ms - 4000) < 0.01;
+		}
+		var _context_built = scr_playback_context_build_for_tune(_boundary_t1_struct, _boundary_run);
+		if (_context_built) {
+			global.current_set = [];
+			scr_button_sync_single_tune_settings_segment({ bpm: 90, tempo_beat_unit_fraction: 0.375 });
+			var _single_segment = global.playback_context.segments[0];
+			_context_pass = _single_segment.filename == ""
+				&& real(_single_segment[$ "tempo_beat_unit_fraction"] ?? 0) == 0.25
+				&& real(_single_segment[$ "bpm"] ?? 0) == 90
+				&& abs(real(_single_segment[$ "end_ms"] ?? -1) - 4000) < 0.01
+				&& array_length(_single_segment.bar_events) == 12;
+			if (_context_pass) {
+				_context_pass = abs(real(_single_segment.bar_events[0][$ "time"] ?? -1)) < 0.01
+					&& abs(real(_single_segment.bar_events[6][$ "time"] ?? -1) - 2000) < 0.01;
+			}
+		}
+		global.active_set = {
+			title: "Tempo fixture",
+			score_override_plan: [],
+			segments: [{ tune_index: 0, filename: "", title: "", bpm: 90, meter: "6/8",
+				tempo_beat_unit_fraction: 0.375, start_ms: 0, content_end_ms: 1, end_ms: 1, bar_events: [] }]
+		};
+		scr_playback_context_build_for_set();
+		_context_pass = _context_pass
+			&& real(global.playback_context.segments[0][$ "tempo_beat_unit_fraction"] ?? 0) == 0.375
+			&& real(global.playback_context.segments[0][$ "bpm"] ?? 0) == 90;
+		global.current_set = _saved_current_set;
+		global.current_set_item_index = _saved_current_set_item_index;
+		global.playback_context = _saved_playback_context;
+		global.active_set = _saved_active_set;
+	}
+	_summary.total += 1;
+	if (_boundary_pass) _summary.passed += 1; else _summary.failed += 1;
+	show_debug_message("[PIPELINE-TEST] " + (_boundary_pass ? "PASS " : "FAIL ")
+		+ "tempo mixed-unit set pickup at 75% hold_ms=" + string(_boundary_ms));
+	_summary.total += 1;
+	if (_context_pass) _summary.passed += 1; else _summary.failed += 1;
+	show_debug_message("[PIPELINE-TEST] " + (_context_pass ? "PASS " : "FAIL ") + "tempo playback context units");
+	_summary.total += 1;
+	if (_optional_context_pass) _summary.passed += 1; else _summary.failed += 1;
+	show_debug_message("[PIPELINE-TEST] " + (_optional_context_pass ? "PASS " : "FAIL ") + "playback context optional metadata");
+	if (!_boundary_t1.ok) tune_diagnostics_log(_boundary_t1.diagnostics, "[PIPELINE-TEST] tempo boundary 1");
+	if (!_boundary_t2.ok) tune_diagnostics_log(_boundary_t2.diagnostics, "[PIPELINE-TEST] tempo boundary 2");
 
 	var _pickup_cases = [
 		{ name: "7+1", abc: "A|B8|c7|d|e8|f7|]", durations: [1,8,7,1,8,7],
@@ -980,8 +1359,8 @@ function tune_pipeline_validate_fixtures() {
 
 	if (array_length(_files) == 0) {
 		show_debug_message("[PIPELINE-TEST] FAIL no ABC fixtures found in " + _fixture_dir);
+		_summary.total += 1;
 		_summary.failed += 1;
-		return _summary;
 	}
 
 	for (var _i = 0; _i < array_length(_files); _i++) {

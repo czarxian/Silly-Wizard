@@ -20,14 +20,21 @@ function gv_parse_meter(_meter_text) {
     return [_num, _den];
 }
 
-/// @function gv_measure_ms(_bpm, _meter_num, _meter_den)
-/// @description Calculate the duration of one measure in milliseconds for the given BPM and time signature.
-/// @param {real} _bpm        Beats per minute (quarter-note BPM).
+/// @function gv_measure_ms(_bpm, _meter_num, _meter_den, _beat_unit_fraction)
+/// @description Calculate measure duration from displayed BPM and the declared Q: unit, falling back to meter inference.
+/// @param {real} _bpm        Displayed beats per minute.
 /// @param {real} _meter_num  Numerator of the time signature.
 /// @param {real} _meter_den  Denominator of the time signature.
+/// @param {real} _beat_unit_fraction Declared Q: unit as a whole-note fraction, or 0 when absent.
 /// @returns {real}  Duration of one measure in ms.
-function gv_measure_ms(_bpm, _meter_num, _meter_den) {
-    var _quarter_ms = 60000 / max(1, real(_bpm));
+/// @reads function parameters
+/// @writes none
+/// @objects none
+/// @callers gv_bind_timeline_on_tune_start, gv_build_set_measure_nav_all, gv_timeline_step_tick, tune_pipeline_validate_fixtures
+function gv_measure_ms(_bpm, _meter_num, _meter_den, _beat_unit_fraction = 0) {
+    var _meter = string(_meter_num) + "/" + string(_meter_den);
+    var _quarter_bpm = timing_get_effective_quarter_bpm_from_beat_unit(_bpm, _beat_unit_fraction, _meter);
+    var _quarter_ms = 60000 / _quarter_bpm;
     return _quarter_ms * real(_meter_num) * (4 / real(_meter_den));
 }
 
@@ -1351,10 +1358,13 @@ function gv_apply_cached_segment_runtime(_seg_idx) {
 ///              the correct measure at any playhead position without re-building state on segment
 ///              transitions.  Entries use absolute timestamps (bar_events in playback_context are
 ///              already shifted to wall-clock time by scr_playback_context_build_for_set).
+///              Fallback measure durations use each segment's declared tempo unit.
 /// @returns {array}  Flat array of nav-entry structs; each entry has the standard fields plus
 ///                   segment_idx.  Empty array on error or non-set mode.
 /// @reads  global.playback_context, global.score_segments_sprites, global.timeline_state
 /// @writes global.playback_set_measure_nav_all
+/// @objects none
+/// @callers scr_button_scripts set preparation
 function gv_build_set_measure_nav_all() {
     global.playback_set_measure_nav_all = [];
 
@@ -1399,7 +1409,7 @@ function gv_build_set_measure_nav_all() {
         var _mp         = string_split(_seg_meter, "/");
         var _mn         = real(_mp[0] ?? 4);
         var _md         = real(_mp[1] ?? 4);
-        var _seg_mms    = gv_measure_ms(_seg_bpm, _mn, _md);
+        var _seg_mms    = gv_measure_ms(_seg_bpm, _mn, _md, real(_seg[$ "tempo_beat_unit_fraction"] ?? 0));
         if (variable_global_exists("timeline_state") && is_struct(global.timeline_state)) {
             global.timeline_state.measure_ms = _seg_mms;
         }
@@ -3975,10 +3985,11 @@ function gv_rt_budget_diag_record_visual_alignment_ms(_abs_delta_ms) {
 // Shared timeline tick so playhead/review input still work when timeline is drawn
 // from RoomUI anchors without an obj_game_viz instance in the room.
 /// @function gv_timeline_step_tick()
-/// @description Per-step tick: advances the playhead clock, handles mouse input for review navigation, smooth-pans the notebeam, and auto-advances the active set segment. Called from obj_game_controller Step event.
+/// @description Per-step tick: advances the playhead clock, handles mouse input, smooth-pans the notebeam, and applies each active set segment's Q:-aware measure timing.
 /// @returns {bool}  false if timeline is disabled or inactive; true otherwise.
 /// @reads  global.timeline_cfg, global.timeline_state, global.TIMELINE_STEP_LAST_MS, global.tune_start_real, global.playback_context
 /// @writes global.TIMELINE_STEP_LAST_MS, global.timeline_state.playhead_ms, global.timeline_state.start_clock_ms, global.playback_context.active_segment, global.timeline_cfg.notebeam_view_offset_ms
+/// @objects none
 /// @callers obj_game_controller Step event
 function gv_timeline_step_tick() {
     if (!variable_global_exists("timeline_cfg") || !is_struct(global.timeline_cfg)) return false;
@@ -4128,7 +4139,8 @@ global.gv_timeline_step_tick_ref = gv_timeline_step_tick;
                 var _meter_num = real(_meter_parts[0] ?? 4);
                 var _meter_den = real(_meter_parts[1] ?? 4);
                 
-                var _new_measure_ms = gv_measure_ms(_seg_bpm, _meter_num, _meter_den);
+                var _new_measure_ms = gv_measure_ms(_seg_bpm, _meter_num, _meter_den,
+                    real(_new_seg[$ "tempo_beat_unit_fraction"] ?? 0));
                 global.timeline_state.measure_ms = _new_measure_ms;
                 global.timeline_state.meter_num = _meter_num;
                 global.timeline_state.meter_den = _meter_den;
@@ -5017,14 +5029,18 @@ function gv_score_plan_prebuild_single_tune(_planned_events) {
 }
 
 // Replace your existing function with this version.
-/// @function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text)
+/// @function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text, _beat_unit_fraction)
 /// @description Fully initialise global.timeline_state for a new playback run: store planned events/spans, build measure nav, reset all review/scoring/loop/player-history state, precompute now-line pulse cues, and invalidate surface caches.
 /// @param {array}  _planned_events  Flat array of planned MIDI event structs.
-/// @param {real}   _bpm             Quarter-note BPM for this tune.
+/// @param {real}   _bpm             Displayed BPM for this tune.
 /// @param {string} _meter_text      Time signature string (e.g. "6/8").
+/// @param {real}   _beat_unit_fraction Declared Q: unit as a whole-note fraction, or 0 when absent.
+/// @returns {undefined}
 /// @reads  global.timeline_cfg
 /// @writes global.timeline_state (all sub-fields), global.timeline_cfg.notebeam_view_offset_*
-function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
+/// @objects none
+/// @callers start_play, gv_bind_from_loaded_tune
+function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text, _beat_unit_fraction = 0) {
     if (!is_array(_planned_events)) _planned_events = [];
 
     if (!variable_global_exists("timeline_state") || !is_struct(global.timeline_state)) {
@@ -5043,12 +5059,12 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
         }
     }
 
-    var _m = gv_parse_meter(_meter_text);
+    var _m = gv_parse_meter(timing_normalize_time_sig(_meter_text));
     var _meter_num = _m[0];
     var _meter_den = _m[1];
 
     var _bpm_safe = max(1, real(_bpm));
-    var _measure_ms = gv_measure_ms(_bpm_safe, _meter_num, _meter_den);
+    var _measure_ms = gv_measure_ms(_bpm_safe, _meter_num, _meter_den, _beat_unit_fraction);
 
     global.timeline_state.active = true;
     // Only a bind that follows a successful tune_start may advance the playhead.
@@ -5287,12 +5303,16 @@ function gv_bind_timeline_on_tune_start(_planned_events, _bpm, _meter_text) {
 
 
 /// @function gv_resolve_loaded_tune_timing()
-/// @description Resolve BPM and meter for timeline binds: Phase-6 tune_metadata first, with the effective runtime BPM taking precedence so every bind matches start_play.
-/// @returns {struct}  Struct with fields: bpm, meter.
+/// @description Resolve displayed BPM, meter and declared Q: unit for timeline binds; the effective runtime BPM takes precedence.
+/// @returns {struct}  Struct with fields: bpm, meter, tempo_beat_unit_fraction.
 /// @reads  global.selected_tune, global.tune_meta, global.tune, global.current_bpm
+/// @writes none
+/// @objects obj_tune
+/// @callers gv_bind_from_loaded_tune, start_play
 function gv_resolve_loaded_tune_timing() {
     var _bpm = 120;
     var _meter = "4/4";
+    var _beat_unit_fraction = 0;
     var _src = undefined;
 
     // Preferred source: loaded/selected tune metadata
@@ -5316,6 +5336,7 @@ function gv_resolve_loaded_tune_timing() {
         } else if (variable_struct_exists(_src, "time_signature")) {
             _meter = string(_src.time_signature);
         }
+        _beat_unit_fraction = real(_src[$ "tempo_beat_unit_fraction"] ?? 0);
     }
 
     if (variable_global_exists("tune") && !is_struct(global.tune) && instance_exists(global.tune)
@@ -5326,7 +5347,8 @@ function gv_resolve_loaded_tune_timing() {
             var _meta_tempo = real(_tune_meta[$ "tempo_default"] ?? 0);
             if (_meta_tempo > 0) _bpm = _meta_tempo;
             var _meta_meter = string(_tune_meta[$ "meter"] ?? "");
-            if (string_pos("/", _meta_meter) > 0) _meter = _meta_meter;
+            if (_meta_meter != "") _meter = _meta_meter;
+            _beat_unit_fraction = real(_tune_meta[$ "tempo_beat_unit_fraction"] ?? 0);
         }
     }
 
@@ -5335,9 +5357,9 @@ function gv_resolve_loaded_tune_timing() {
     }
 
     _bpm = max(1, _bpm);
-    if (string_pos("/", _meter) <= 0) _meter = "4/4";
+    _meter = timing_normalize_time_sig(_meter);
 
-    return { bpm: _bpm, meter: _meter };
+    return { bpm: _bpm, meter: _meter, tempo_beat_unit_fraction: _beat_unit_fraction };
 }
 
 
@@ -5382,12 +5404,27 @@ function gv_get_planned_events_for_viz() {
 
 
 /// @function gv_bind_from_loaded_tune()
-/// @description Convenience wrapper: resolves planned events and timing from the loaded tune globals and calls gv_bind_timeline_on_tune_start.
-/// @reads  global.playback_events, global.tune, global.tune_settings, global.selected_tune, global.tune_meta (via helpers)
+/// @description Bind planned events using the active set segment's timing or the loaded tune's displayed BPM, meter and declared tempo unit.
+/// @returns {undefined}
+/// @reads  global.playback_context, global.playback_events, global.tune, global.tune_settings, global.selected_tune, global.tune_meta (via helpers)
+/// @writes global.timeline_state, global.timeline_cfg (via timeline bind)
+/// @objects obj_tune
+/// @callers scr_button_scripts, gv_notebeam_zoom_by_steps, gv_draw_tune_structure_panel
 function gv_bind_from_loaded_tune() {
     var _events = gv_get_planned_events_for_viz();
     var _timing = gv_resolve_loaded_tune_timing();
-    gv_bind_timeline_on_tune_start(_events, _timing.bpm, _timing.meter);
+    if (variable_global_exists("playback_context") && is_struct(global.playback_context)
+        && string(global.playback_context[$ "mode"] ?? "") == "set") {
+        var _segment = scr_playback_context_get_active_segment();
+        if (is_struct(_segment)) {
+            _timing = {
+                bpm: real(_segment[$ "bpm"] ?? 120),
+                meter: string(_segment[$ "meter"] ?? "4/4"),
+                tempo_beat_unit_fraction: real(_segment[$ "tempo_beat_unit_fraction"] ?? 0)
+            };
+        }
+    }
+    gv_bind_timeline_on_tune_start(_events, _timing.bpm, _timing.meter, _timing.tempo_beat_unit_fraction);
 }
 
 /// @function gv_find_anchor_id_by_name(_ui_name)

@@ -23,7 +23,7 @@ The workspace also contains `_incoming/` for developer ABC ingestion. Workbench 
 
 ## Built-in Tunes
 
-Built-in examples are read-only under `tunes_builtin/`. In IDE runs this maps to the project `datafiles/tunes_builtin/` folder. In packaged runs it maps to `program_directory/tunes_builtin/`. Built-in tune folders use the same internal artifact structure as workspace tunes, but loading them must not rebuild a missing compiled cache or rewrite a manifest.
+Built-in examples are read-only under `working_directory/tunes_builtin/` in IDE and packaged runs. Their source files live under the project's `datafiles/tunes_builtin/` and must be registered as Included Files for staging. Built-in tune folders use the same internal artifact structure as workspace tunes, but loading them must not rebuild a missing compiled cache or rewrite a manifest. The owner validated staged IDE discovery and Accept, including built-in and writable collisions; packaged execution still requires runtime validation.
 
 ## Persistent Data
 
@@ -51,7 +51,9 @@ data/
 
 `library/` stores runtime copies of static library files such as `rhythm_rules.json` and `Embellishment Library.csv`.
 
-Successful candidates use the normal tune layout inside `tune/`; the active candidate's identity and diagnostics live only in memory. Game startup has no active candidate, and old folders and legacy selection markers are never used to restore one. New imports use an unused numbered directory to avoid overwriting retained files; these directories are not a candidate history. Superseded folders are not deleted automatically. Rejected imports can lack a tune manifest. The score batch in a successful candidate is for the existing manual renderer; it does not run automatically.
+Successful candidates use the normal tune layout inside `tune/`; the active candidate's identity and diagnostics live only in memory. Game startup has no active candidate, and old folders and legacy selection markers are never used to restore one. New imports use an unused numbered directory. Cancel, replacement and successful Accept remove the current slot; failures are reported, and older inactive folders are not automatically removed. Rejected candidates can lack a tune manifest.
+
+Accept rejects an existing workspace or built-in identity and an occupied destination. It copies verified artifacts and any existing score assets to a new workspace folder and publishes the manifest last. Missing roots and unreadable or invalid discovered manifests block acceptance; GameMaker's directory enumeration cannot distinguish an inaccessible directory from an empty one, so identity checks cannot guarantee detection inside an unenumerable directory. The candidate-path score batch is not copied and rendering is not run automatically. A copy failure can leave an undiscoverable, manifest-less destination, whose path is reported in debug output for cleanup. The owner validated Accept/Cancel and both library collision checks in the IDE.
 
 ## scr_path API
 

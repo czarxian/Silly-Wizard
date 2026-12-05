@@ -1,0 +1,18 @@
+X:1
+T:A Hundred Pipers
+M:6/8
+L:1/8
+R:March
+C:Traditional
+Q:100
+K:HP
+V:pipes_melody
+P:1
+d/4e3/4|{gfg}f2 A {g}A3/2B/2{G}A|{gBd}B2 d {gdc}d2 {gf}g|{ag}a2 f {gfg}f3/2e/2d|{gfg}f2 e {g}e3/2d/2e|
+|{gfg}f2 A {g}A3/2B/2{G}A|{gBd}B2 d {gdc}d2 {gf}g|{ag}a2 f {g}e3/2d/2e|{g}d3 {G}d2|
+d/4e3/4|{gfg}f2 A {g}A3/2B/2{G}A|{gBd}B2 d {gdc}d2 {gf}g|{ag}a2 f {gfg}f3/2e/2d|{gfg}f2 e {g}e3/2d/2e|
+|{gfg}f2 A {g}A3/2B/2{G}A|{gBd}B2 d {gdc}d2 {gf}g|{ag}a2 f {g}e3/2d/2e|{g}d3 {G}d2|
+c/4d3/4|{g}e2 {GdG}e {g}e3/2c/2e|{gfg}f2 a {g}a2 f|{gef}e2 c {gcd}c3/2B/2{G}A|{gcd}c2 {e}B {G}B3/2c/2d|
+|{g}e2 {GdG}e {g}e3/2c/2e|a2 {GdG}a {g}a3/2g/2f|{gef}e2 c {gBd}B3/2A/2B|{g}A3 {GAG}A2|
+c/4d3/4|{g}e2 {GdG}e {g}e3/2c/2e|{gfg}f2 a {g}a2 f|{gef}e2 c {gcd}c3/2B/2{G}A|{gcd}c2 {e}B {G}B3/2c/2d|
+|{g}e2 {GdG}e {g}e3/2c/2e|a2 {GdG}a {g}a3/2g/2f|{gef}e2 c {gBd}B3/2A/2B|{g}A3 {GAG}A2|]

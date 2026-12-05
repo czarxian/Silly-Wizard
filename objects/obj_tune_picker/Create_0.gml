@@ -61,10 +61,14 @@ detail_abc_toggle_rect = undefined;
 detail_message = "";
 candidate_data = { status: "empty" };
 candidate_active = false;
+candidate_preview_settings = undefined;
+candidate_cleanup_revision = 0;
 candidate_part_channel = -1;
 candidate_message = "";
 candidate_import_rect = undefined;
 candidate_view_rect = undefined;
+candidate_accept_rect = undefined;
+candidate_cancel_rect = undefined;
 audio_preview = { active: false, groups: [], group_index: 0, start_ms: 0,
     device: -1, device_name: "", notes: {} };
 audio_preview_message = "";

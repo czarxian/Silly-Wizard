@@ -228,6 +228,12 @@ Constraints:
 5. **Unknown embellishments fail closed.** A missing pattern + target + voice definition blocks
   run construction; partial playback without a written ornament is forbidden.
 
+Tempo BPM is expressed in the unit declared by ABC `Q:`. At runtime, project using the compiled
+`tempo_beat_unit_fraction`; infer the unit from meter only when the source declares none. BPM
+overrides and set percentages retain displayed BPM semantics. Count-in, metronome, set boundaries
+and timeline measure durations must use the same interpretation as the projected events.
+ABC ingestion is the supported boundary for producing current compiled artifacts.
+
 ### 4.1 Rhythm profile composition
 
 Rhythm behavior is composed from reusable catalogs rather than one row for every combination:

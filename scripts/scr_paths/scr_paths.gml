@@ -38,10 +38,10 @@ function scr_path_is_ide_runtime() {
 }
 
 /// @function scr_path(_category)
-/// @description Return the canonical directory for one filesystem category.
+/// @description Return the canonical directory for one filesystem category; built-in tunes use the staged working directory.
 /// @param {string} _category One of tunes, tunes_builtin, data, config, players, sets, performances, debug, exports, calibration, library, or library_seed.
 /// @returns {string} Normalized absolute directory path ending with '/'.
-/// @reads environment LOCALAPPDATA, program_directory, IDE runtime state
+/// @reads environment LOCALAPPDATA, working_directory, program_directory, IDE runtime state
 /// @writes none
 /// @objects none
 /// @callers all filesystem-owning systems
@@ -65,10 +65,7 @@ function scr_path(_category) {
     }
 
     if (category == SCR_PATH_TUNES_BUILTIN) {
-        if (scr_path_is_ide_runtime()) {
-            return "C:/Users/xian/GameMakerProjects/Silly-Wizard/datafiles/tunes_builtin/";
-        }
-        return scr_path_normalize_dir(program_directory + "tunes_builtin/");
+        return scr_path_normalize_dir(working_directory + "tunes_builtin/");
     }
 
     show_debug_message("scr_path: unknown category '" + category + "'");

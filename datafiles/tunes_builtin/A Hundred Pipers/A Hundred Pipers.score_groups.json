@@ -1,0 +1,11 @@
+{
+  "default_group": "pipes_melody",
+  "groups": [
+    {
+      "group": "pipes_melody",
+      "part_voice": "pipes_melody",
+      "part_channel": 2,
+      "subdir": "pipes_melody"
+    }
+  ]
+}

@@ -770,16 +770,21 @@ function tune_compiled_melody_map(_compiled) {
 // ---------------------------------------------------------------------------
 
 /// @function run_build_stage_resolve_config(_ctx)
-/// @description Stage 1: resolve BPM, unit duration and MIDI base settings for a compiled tune.
+/// @description Stage 1: resolve displayed BPM, Q:-aware unit duration and MIDI base settings for a compiled tune.
 /// @param {struct} _ctx  Run context
 /// @returns {undefined}
+/// @reads compiled tune, run config, rhythm registry
+/// @writes _ctx.resolved
+/// @objects none
+/// @callers run_build
 function run_build_stage_resolve_config(_ctx) {
 	var _compiled = _ctx[$ "compiled"];
 	var _config = _ctx[$ "config"];
 	var _bpm = real(_config[$ "bpm"] ?? _compiled[$ "tempo_default"] ?? 120);
 	if (_bpm <= 0) _bpm = 120;
 	var _meter = string(_compiled[$ "meter"] ?? "4/4");
-	var _quarter_bpm = tune_get_effective_quarter_bpm(_bpm, _meter);
+	var _quarter_bpm = timing_get_effective_quarter_bpm_from_beat_unit(
+		_bpm, real(_compiled[$ "tempo_beat_unit_fraction"] ?? 0), _meter);
 	var _unit_multiplier = tune_note_fraction_to_quarter_multiplier(_compiled[$ "unit_note_length"] ?? "1/8");
 	if (_unit_multiplier <= 0) _unit_multiplier = 0.5;
 	var _resolved = {
