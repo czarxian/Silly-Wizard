@@ -42,9 +42,9 @@ This ensures deterministic, real‑time playback with no per‑frame computation
 
 **Tune management UI — active:** use [TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md](TUNE_MANAGEMENT_CURRENT_STATE_REPORT.md) as the authoritative source for pipeline, window-system, asset, data-contract, and UI roadmap decisions. The milestone tracker below records execution status only; detailed architecture and acceptance criteria stay in the report.
 
-**Workbench candidate slice:** the owner validated normal-artifact candidate ingestion, the manual score batch, session-only replacement, Candidate Score review, Accept/Cancel, and built-in and workspace identity collisions. Candidate Rhythm now uses staged ABC, manifest and compiled data plus the general rhythm registry, without player tune preferences; its runtime validation is pending. Accept publishes a new workspace tune with its manifest last; Cancel deletes the current candidate staging slot. File-picker cancellation leaves the candidate unchanged, and restart does not restore it. In-app ABC editing, existing-tune refinement and bulk regeneration remain later work; the retained Sets pane is unchanged.
+**Workbench candidate slice:** the owner validated normal-artifact candidate ingestion, session-only replacement, Candidate Score review, Accept/Cancel, and built-in and workspace identity collisions. Automatic score rendering is complete and runtime-validated in the IDE and packaged EXE. Candidate Rhythm uses staged ABC, manifest and compiled data plus the general rhythm registry, without player tune preferences; its runtime validation is pending. Accept publishes a new workspace tune with its manifest last; Cancel deletes the current candidate staging slot. File-picker cancellation leaves the candidate unchanged, and restart does not restore it. In-app ABC editing, existing-tune refinement and bulk regeneration remain later work; the retained Sets pane is unchanged.
 
-**Workbench audio preview:** the owner validated Play/Stop for accepted tunes and the ingested candidate. Shared MIDI readiness without a settling delay passed fresh-launch Preview and Calibration, repeated use, output change/reopen, and normal-gameplay regression tests. Preview and Calibration play on the configured output; normal gameplay retains its own initialization and prime. Preview reuses `run_build`, shared single-tune configuration, timestamp grouping and MIDI note dispatch, with a picker-owned clock/cursor and note cleanup; it does not enter gameplay or create history/performance runs. The owner runtime-validated the two-row Workbench layout, compact icon transport and Score/Structure content-space cleanup, including browsing, filters, candidate views and scrolling. Count-in, metronome, seek/loop/pause, Score synchronization and automatic rendering are excluded.
+**Workbench audio preview:** the owner validated Play/Stop for accepted tunes and the ingested candidate. Shared MIDI readiness without a settling delay passed fresh-launch Preview and Calibration, repeated use, output change/reopen, and normal-gameplay regression tests. Preview and Calibration play on the configured output; normal gameplay retains its own initialization and prime. Preview reuses `run_build`, shared single-tune configuration, timestamp grouping and MIDI note dispatch, with a picker-owned clock/cursor and note cleanup; it does not enter gameplay or create history/performance runs. The owner runtime-validated the two-row Workbench layout, compact icon transport and Score/Structure content-space cleanup, including browsing, filters, candidate views and scrolling. Count-in, metronome, seek/loop/pause and Score synchronization are excluded.
 
 Candidate preview BPM/swing/grace are now picker-owned session settings, isolated from accepted-tune preferences and applied on the next Play. Missing/nonpositive candidate tempo uses the existing 120 BPM playback fallback without changing authored metadata. Runtime validation is pending.
 
@@ -54,7 +54,7 @@ Candidate preview BPM/swing/grace are now picker-owned session settings, isolate
 
 **Non-blocking follow-up:** full set runtime/regression testing remains outstanding: mixed Q: units, entry BPM overrides/set percentages, initial count-in, gaps, pickup/boundary transitions and timeline/Score alignment. Fixture coverage does not replace end-to-end set testing. This follow-up does not block the bounded Workbench/timing checkpoint; packaged built-in-library execution also remains unvalidated.
 
-**Non-blocking score metadata question (2026-12-05):** the built-in A Hundred Pipers bundle declares 212x80 image dimensions in `score_images.json`, while its 36 PNGs are 82-188 pixels wide and 80 pixels high. All images exist, written-span/image counts match and playback mapping indices are valid. The owner runtime-tested the bundle with no observed Score anomaly. Confirm the intended dimension semantics separately; there is no demonstrated runtime defect or bundle invalidity, and this question does not block the checkpoint.
+**Score dimension metadata follow-up - corrected and validated (2026-12-05):** with task-specific owner authorization, the existing external `C:\tools\abc_to_png.js` exporter now reads actual PNG dimensions from the IHDR header after rasterization in both ABC and snippet export paths, rather than recording requested dimensions. An isolated A Hundred Pipers regeneration produced 36/36 dimension entries matching the physical PNGs and 36/36 byte-identical images compared with the committed bundle; all non-dimension metadata and mappings were unchanged. Only its corrected `score_images.json` was copied back. Exporter syntax and five focused dimension/header checks passed. Cropping, rasterization and runtime consumers are unchanged; no tooling was introduced or replaced. The exporter remains outside this Git repository.
 
 - [x] **Shared Preview/Calibration MIDI initialization:** runtime-validated with the immediate device-0 prime and no settling delay.
 
@@ -64,7 +64,54 @@ Candidate preview BPM/swing/grace are now picker-owned session settings, isolate
 
 **Score/Marker control repair:** prepared timelines no longer disable the score-visibility toggle; live playback remains locked and other control gates are unchanged. GameMaker validation is pending.
 
-**Renderer experiment paused:** the incomplete launcher and smoke-test resources were unregistered after the extension prevented the project from opening. The existing accepted-tune batch path remains unchanged. Do not resume renderer or packaging work until the project owner confirms it opens and approves the next step.
+**Automatic candidate score rendering - complete (2026-12-05):**
+the owner approved bundling the existing renderer/dependencies and adapting the fixed-purpose
+Windows launcher. Phase 1 establishes `tools/score_renderer/abc_to_png.js` as the authoritative
+component source; its portable process/error boundary preserves engraving/rasterization and
+actual PNG dimensions. The existing ignored dependency bundle supplies the pinned executables
+and locked module closure without downloads. The archive builder verifies all 39 package
+versions and writes fresh source/component hashes.
+
+Phase 2 initially used an archive-only `ScoreRenderer` extension, before the launcher and
+candidate integration were added. Its archive deploys
+`score_renderer/` beneath `working_directory`; startup logs the expected deployment root.
+Automated validation passed all 2,091 archive files by path/case/SHA-256, empty-PATH and
+Unicode-path rendering, 3/3 smoke image dimensions, 36/36 byte-identical A Hundred Pipers
+images with unchanged corrected metadata/mappings, explicit invalid-settings/missing-input/
+missing-rasterizer failures, and 6/6 PNG header/dimension checks.
+
+**Phase 2 owner gate (passed):** the owner was asked to open/run the project in GameMaker and verify extraction in
+both IDE and Windows packaged execution using `tools/score_renderer/verify-archive-probe.ps1`.
+The first IDE attempt failed while reading the extension definition: the preserved older
+schema included `order` where the current reader expected `origname`. Registration now
+matches the current valid GiavappsMIDI extension's field names/types, including `ProxyFiles`
+and `usesRunnerInterface`. The next owner run successfully loaded/compiled the project but
+failed during `WriteExtensions` ZIP extraction, before launching the game. The archive had
+zero explicit directory records; its first file required the absent `score_renderer/licenses/`
+parent. Packaging now emits 261 explicit directory records, with directory attributes and
+parents preceding children, before the same 2,091 runtime files. The structural verifier runs
+during archive creation and before deployed-file checks. It rejects the original file-only
+archive plus missing-parent, late-parent, wrong-root and missing-directory-attribute fixtures.
+Directory-driven extraction passed without implicitly creating file parents; every file
+path/SHA-256 remains unchanged. The layout and extension registration are unchanged.
+The owner reports that both the GameMaker IDE and packaged Windows EXE deployment passed
+the archive verifier. The fixed-purpose launcher atomically assigns the process to a kill-on-close
+Windows job at creation, eliminating the suspended-process failure path and its blocking
+wait. It polls without waiting, cancels descendants, and cleans up remaining descendants on
+renderer failure. Candidate-owned attempts render sequentially and are promoted only after
+all voices validate. Accept waits for drain and copies only revalidated manifests and PNGs;
+Cancel and replacement cancel and drain first. Failed rendering does not block Accept.
+Candidate ingestion no longer requires a BAT; developer manual ingestion remains separate.
+
+Isolated native tests passed the deployed DLL with empty PATH, hostile NODE_OPTIONS,
+Unicode/metacharacter paths, missing runtime/rasterizer, malformed settings, PNG dimensions,
+pickup/no-pickup image numbering and mappings, process-tree failure/cancellation and
+host-exit cleanup. A Hundred Pipers regenerated with 36/36 byte-identical images and
+unchanged metadata. The owner validated automatic rendering in the IDE and packaged EXE,
+multipart rendering, Preview, Score, Accept, retained score assets and rediscovery after
+restart. Renderer failure was visible and Accept succeeded without Score assets. Manual
+cancel-during-render was impractical because rendering completed too quickly; the passing
+isolated cancellation and process-tree tests cover that path without an artificial delay.
 
 ### Tune Pipeline Checkpoint (2026-08-19)
 
@@ -132,7 +179,7 @@ TM4.4; remaining backend gates still apply to release and to any feature that de
 - [ ] **TM3.3 — Add independent score preview** (after TM2.5 and TM0.3). Selected-part per-bar score images retain Structure's written order and ABC line groups, with image-dimension sizing at a common scale and visible mismatch/missing/error states. Aros Park written-image mapping passed initial runtime testing; the Score sizing correction and broader validation remain pending. Full score engraving, page navigation, and zoom are not included.
 - [ ] **TM3.4 — Add independent audio preview transport** (after TM2.3). All-voices Play/Stop and shared MIDI readiness passed owner testing. Broader transport controls remain deferred.
 - [ ] **TM3.5 — Add Play handoff regression** (after TM3.1–TM3.3). Runtime validation remains pending; audio preview is not a prerequisite.
-- [ ] **TM4.1 — Implement import staging and review** (after TM1.1 and TM2.5). Normal-artifact import, manual score rendering, session-only replacement and Diagnostics/Structure/Score/ABC review passed owner runtime validation. Candidate Play/Stop, shared MIDI readiness and Accept/Cancel passed owner testing, including built-in and writable identity collisions. Candidate Rhythm validation remains pending.
+- [ ] **TM4.1 — Implement import staging and review** (after TM1.1 and TM2.5). Normal-artifact import, automatic score rendering, session-only replacement and Diagnostics/Structure/Score/ABC review passed owner runtime validation. Candidate Play/Stop, shared MIDI readiness and Accept/Cancel passed owner testing, including built-in and writable identity collisions. Candidate Rhythm validation remains pending.
 - [ ] **TM4.2 — Implement transactional ingest/re-ingest** (after TM4.1). New-tune acceptance uses verified copies and manifest-last publication and passed owner runtime validation. Existing-tune re-ingestion is deferred.
 - [ ] **TM4.3 — Add raw/prepared ABC views** (after TM4.1). Read-only Raw/Prepared ABC inspection is code-complete in the initial workbench; runtime validation pending. Import, editing, and transactional regeneration remain deferred.
 - [ ] **TM4.4 — Build structure/source mapping view and review internal pickups** (after TM1.3 and TM3.3; owner design input required before final mapping). A basic read-only compiled-bar/role view is code-complete; complete written-bar/playback/image mapping and internal-pickup semantics remain deferred and runtime-unverified.

@@ -89,6 +89,7 @@
   "name":"Silly-Wizard",
   "resources":[
     {"id":{"name":"GiavappsMIDI","path":"extensions/GiavappsMIDI/GiavappsMIDI.yy",},},
+    {"id":{"name":"ScoreRenderer","path":"extensions/ScoreRenderer/ScoreRenderer.yy",},},
     {"id":{"name":"fnt_button","path":"fonts/fnt_button/fnt_button.yy",},},
     {"id":{"name":"fnt_measure","path":"fonts/fnt_measure/fnt_measure.yy",},},
     {"id":{"name":"fnt_setting","path":"fonts/fnt_setting/fnt_setting.yy",},},

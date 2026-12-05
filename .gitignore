@@ -10,5 +10,12 @@ sprites.info.json
 *.yyp.bak_*
 /datafiles/Silly-Wizard.lnk
 
-# Paused renderer experiment, including its downloaded tools and build outputs.
-/tools/score_renderer/
+# Preserve experiments/build intermediates; track the authoritative renderer and packaging checks.
+/tools/score_renderer/*
+!/tools/score_renderer/abc_to_png.js
+!/tools/score_renderer/package.json
+!/tools/score_renderer/package-lock.json
+!/tools/score_renderer/build-archive-probe.ps1
+!/tools/score_renderer/verify-archive-probe.ps1
+!/tools/score_renderer/renderer_launcher.cpp
+!/tools/score_renderer/test-launcher.ps1

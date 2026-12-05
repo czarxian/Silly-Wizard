@@ -41,7 +41,7 @@
   "image_meta": [
     {
       "file": "m000.png",
-      "width_px": 212,
+      "width_px": 82,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -58,7 +58,7 @@
     },
     {
       "file": "m001.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -75,7 +75,7 @@
     },
     {
       "file": "m002.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -92,7 +92,7 @@
     },
     {
       "file": "m003.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -109,7 +109,7 @@
     },
     {
       "file": "m004.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -126,7 +126,7 @@
     },
     {
       "file": "m005.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -143,7 +143,7 @@
     },
     {
       "file": "m006.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -160,7 +160,7 @@
     },
     {
       "file": "m007.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -177,7 +177,7 @@
     },
     {
       "file": "m008.png",
-      "width_px": 212,
+      "width_px": 150,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -194,7 +194,7 @@
     },
     {
       "file": "m009.png",
-      "width_px": 212,
+      "width_px": 82,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -211,7 +211,7 @@
     },
     {
       "file": "m010.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -228,7 +228,7 @@
     },
     {
       "file": "m011.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -245,7 +245,7 @@
     },
     {
       "file": "m012.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -262,7 +262,7 @@
     },
     {
       "file": "m013.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -279,7 +279,7 @@
     },
     {
       "file": "m014.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -296,7 +296,7 @@
     },
     {
       "file": "m015.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -313,7 +313,7 @@
     },
     {
       "file": "m016.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -330,7 +330,7 @@
     },
     {
       "file": "m017.png",
-      "width_px": 212,
+      "width_px": 150,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -347,7 +347,7 @@
     },
     {
       "file": "m018.png",
-      "width_px": 212,
+      "width_px": 82,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -364,7 +364,7 @@
     },
     {
       "file": "m019.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -381,7 +381,7 @@
     },
     {
       "file": "m020.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -398,7 +398,7 @@
     },
     {
       "file": "m021.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -415,7 +415,7 @@
     },
     {
       "file": "m022.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -432,7 +432,7 @@
     },
     {
       "file": "m023.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -449,7 +449,7 @@
     },
     {
       "file": "m024.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -466,7 +466,7 @@
     },
     {
       "file": "m025.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -483,7 +483,7 @@
     },
     {
       "file": "m026.png",
-      "width_px": 212,
+      "width_px": 150,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -500,7 +500,7 @@
     },
     {
       "file": "m027.png",
-      "width_px": 212,
+      "width_px": 82,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -517,7 +517,7 @@
     },
     {
       "file": "m028.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -534,7 +534,7 @@
     },
     {
       "file": "m029.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -551,7 +551,7 @@
     },
     {
       "file": "m030.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -568,7 +568,7 @@
     },
     {
       "file": "m031.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -585,7 +585,7 @@
     },
     {
       "file": "m032.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -602,7 +602,7 @@
     },
     {
       "file": "m033.png",
-      "width_px": 212,
+      "width_px": 187,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,
@@ -619,7 +619,7 @@
     },
     {
       "file": "m034.png",
-      "width_px": 212,
+      "width_px": 188,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.699999999999996,
@@ -636,7 +636,7 @@
     },
     {
       "file": "m035.png",
-      "width_px": 212,
+      "width_px": 150,
       "height_px": 80,
       "staff_top_px": 24,
       "staff_bottom_px": 55.7,

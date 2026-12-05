@@ -1,6 +1,7 @@
 // obj_tune_picker Step
 // Allow mouse-wheel scrolling through the virtualized tune list while the tune window is open.
 
+scr_tune_workbench_render_tick(id);
 var tune_layer_id = layer_get_id("tune_window_layer");
 if (tune_layer_id == -1) exit;
 if (!layer_get_visible(tune_layer_id)) exit;

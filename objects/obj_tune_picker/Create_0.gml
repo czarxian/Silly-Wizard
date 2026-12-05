@@ -65,6 +65,7 @@ candidate_preview_settings = undefined;
 candidate_cleanup_revision = 0;
 candidate_part_channel = -1;
 candidate_message = "";
+candidate_render_action = undefined;
 candidate_import_rect = undefined;
 candidate_view_rect = undefined;
 candidate_accept_rect = undefined;

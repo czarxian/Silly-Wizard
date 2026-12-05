@@ -1,8 +1,8 @@
 // Minimal "create a new tune" workflow: ABC text in, tune folder out.
 // See TUNE_PIPELINE_CONTRACT.md §7. This is the authoring path that replaces the Excel export.
 //
-// The authoring path writes canonical ABC/compiled/manifest artifacts plus a non-executing
-// score-image export batch. Engraving remains an external Node tool invocation.
+// The authoring path writes canonical ABC/compiled/manifest artifacts. Developer ingestion
+// retains a manual batch; candidate engraving uses the bundled, contained renderer.
 
 #macro TUNE_STAGING_FOLDER "_incoming"
 #macro TUNE_PIPELINE_FIXTURE_FOLDER "_pipeline_fixtures"
@@ -38,7 +38,7 @@ function tune_candidate_read_source(_path) {
 /// @reads selected file
 /// @writes candidate source
 /// @objects none
-/// @callers tune_candidate_import, tune_candidate_copy_score_tree, tune_candidate_publish
+/// @callers tune_candidate_import, tune_candidate_copy_score_assets, tune_candidate_render_next, tune_candidate_render_poll, tune_candidate_publish
 function tune_candidate_copy_verified(_source, _destination) {
 	if (!file_exists(_source) || file_exists(_destination)) return false;
 	file_copy(_source, _destination);
@@ -359,33 +359,50 @@ function tune_candidate_discard(_revision) {
 	}
 }
 
-/// @function tune_candidate_copy_score_tree(_source, _destination)
-/// @description Copy score assets byte-for-byte, excluding the candidate-specific render batch.
-/// @param {string} _source Candidate score directory ending with '/'.
-/// @param {string} _destination New workspace score directory ending with '/'.
-/// @returns {bool} Whether all enumerated assets were copied and verified.
-/// @reads candidate score files
-/// @writes new workspace score files
+/// @function tune_candidate_copy_score_assets(_candidate, _source, _destination)
+/// @description Copy only revalidated score manifests and their listed PNGs.
+/// @param {struct} _candidate Candidate and completed render state.
+/// @param {string} _source Candidate tune directory.
+/// @param {string} _destination Workspace tune directory.
+/// @returns {bool} Whether completed runtime assets were copied and verified.
+/// @reads candidate score manifests and PNGs
+/// @writes workspace score manifests and PNGs
 /// @objects none
-/// @callers tune_candidate_publish, tune_candidate_copy_score_tree
-function tune_candidate_copy_score_tree(_source, _destination) {
-	if (!directory_exists(_source) || !scr_path_ensure_parent_dir(_destination + ".keep")) return false;
-	var _dirs = [];
-	var _files = [];
-	var _name = file_find_first(_source + "*", fa_directory | fa_hidden | fa_sysfile | fa_readonly | fa_archive);
-	while (_name != "") {
-		if (_name != "." && _name != "..") {
-			if (directory_exists(_source + _name)) array_push(_dirs, _name);
-			else if (string_lower(_name) != "render_score_images.bat") array_push(_files, _name);
+/// @callers tune_candidate_publish
+function tune_candidate_copy_score_assets(_candidate, _source, _destination) {
+	var _render = _candidate[$ "render"];
+	if (!is_struct(_render) || _render.status != "ready") return true;
+	var _bundles = [];
+	try {
+		if (!is_array(_render.attempts) || array_length(_render.attempts) != array_length(_render.voices)) {
+			throw "Completed score group list is invalid.";
 		}
-		_name = file_find_next();
-	}
-	file_find_close();
-	for (var _i = 0; _i < array_length(_files); _i++) {
-		if (!tune_candidate_copy_verified(_source + _files[_i], _destination + _files[_i])) return false;
-	}
-	for (var _j = 0; _j < array_length(_dirs); _j++) {
-		if (!tune_candidate_copy_score_tree(_source + _dirs[_j] + "/", _destination + _dirs[_j] + "/")) return false;
+		for (var _i = 0; _i < array_length(_render.attempts); _i++) {
+			var _voice = _render.attempts[_i].voice;
+			if (_voice != _render.voices[_i]) throw "Completed score group identity changed.";
+			var _from = _source + "score/" + _voice + "/";
+			var _validated = tune_candidate_render_validate(_candidate, _from, _voice);
+			if (!_validated.ok) throw _validated.message;
+			array_push(_bundles, { voice: _voice, from: _from, images: _validated.images });
+		}
+		for (var _b = 0; _b < array_length(_bundles); _b++) {
+			var _bundle = _bundles[_b];
+			var _to = _destination + "score/" + _bundle.voice + "/";
+			if (!scr_path_ensure_parent_dir(_to + ".keep")
+				|| !tune_candidate_copy_verified(_bundle.from + "score_images.json", _to + "score_images.json")) {
+				throw "Cannot copy score manifest for " + _bundle.voice + ".";
+			}
+			for (var _j = 0; _j < array_length(_bundle.images); _j++) {
+				var _name = _bundle.images[_j];
+				if (!tune_candidate_copy_verified(_bundle.from + _name, _to + _name)) throw "Cannot copy score image " + _name + ".";
+			}
+		}
+	} catch (_error) {
+		tune_candidate_render_fail(_candidate, "Score was not accepted: " + string(_error));
+		if (!tune_candidate_remove_tree(_destination + "score/")) {
+			show_debug_message("[SCORE-RENDER] Cannot remove incomplete workspace score: " + _destination + "score/");
+			return false;
+		}
 	}
 	return true;
 }
@@ -433,14 +450,18 @@ function tune_candidate_check_identity(_uid) {
 }
 
 /// @function tune_candidate_publish(_record)
-/// @description Copy one validated candidate into a new workspace folder, publishing its manifest last.
+/// @description Publish a validated candidate and only its completed runtime score assets, manifest last.
 /// @param {struct} _record Session candidate identity and artifact hashes.
 /// @returns {struct} Publication status, message and accepted UID on success.
-/// @reads candidate artifacts, workspace and built-in manifests
-/// @writes a new workspace tune folder
+/// @reads candidate artifacts, render state, score assets, workspace and built-in manifests
+/// @writes a new workspace tune folder, render failure state and debug output
 /// @objects none
 /// @callers Tune Workbench
 function tune_candidate_publish(_record) {
+	var _render = is_struct(_record) ? _record[$ "render"] : undefined;
+	if (is_struct(_render) && (_render.status == "rendering" || _render.status == "cancelling")) {
+		return { ok: false, message: "Wait for score rendering to finish before accepting." };
+	}
 	var _candidate = tune_candidate_load(_record);
 	if (string(_candidate[$ "status"] ?? "") != "ready") {
 		return { ok: false, message: string(_candidate[$ "message"] ?? "Candidate validation failed.") };
@@ -481,13 +502,9 @@ function tune_candidate_publish(_record) {
 			return { ok: false, message: "Could not copy tune artifacts. The unpublished destination requires cleanup; see debug output." };
 		}
 	}
-	var _asset_dirs = ["score/", "images/"];
-	for (var _a = 0; _a < array_length(_asset_dirs); _a++) {
-		if (directory_exists(_source + _asset_dirs[_a])
-			&& !tune_candidate_copy_score_tree(_source + _asset_dirs[_a], _destination + _asset_dirs[_a])) {
-			show_debug_message("[TUNE-WORKBENCH] Unpublished destination requires cleanup: " + _destination);
-			return { ok: false, message: "Could not copy tune assets. The unpublished destination requires cleanup; see debug output." };
-		}
+	if (!tune_candidate_copy_score_assets(_candidate, _source, _destination)) {
+		show_debug_message("[TUNE-WORKBENCH] Unpublished destination requires cleanup: " + _destination);
+		return { ok: false, message: "Could not verify or copy score assets. The unpublished destination requires cleanup; see debug output." };
 	}
 	var _temp_manifest = _destination + "tune.meta.json.pending";
 	var _final_manifest = _destination + TUNE_MANIFEST_FILENAME;
@@ -703,11 +720,12 @@ function tune_author_score_resolve_image_width(_compiled, _authored) {
 /// @param {real}   _width             Resolved image width, emitted only as an explicit override
 /// @param {bool}   _merge_split_bars  Whether the engraver should merge complementary partial bars
 /// @param {struct} [_authored]        Manifest `authored` struct, or undefined
+/// @param {string} [_part_voice]       Canonical voice selected for engraving
 /// @returns {string}  Written path, or an empty string when writing failed
 /// @reads   manifest authored overrides
 /// @writes  <tune>/score/abc_to_png_settings.json or per-voice score subdirectory settings
 /// @objects none
-/// @callers tune_author_write_score_image_batch
+/// @callers tune_author_write_score_image_batch, tune_candidate_render_next
 function tune_author_write_score_settings(_score_dir, _width, _merge_split_bars, _authored = undefined, _part_voice = "") {
 	var _path = _score_dir + (string(_part_voice) == "" ? "" : string(_part_voice) + "/") + "abc_to_png_settings.json";
 	if (string(_part_voice) != "") {
@@ -761,18 +779,18 @@ function tune_author_score_image_export_command(_abc_path, _score_dir, _width, _
 	return _cmd;
 }
 
-/// @function tune_author_write_score_image_batch(_dir, _folder, _compiled)
-/// @description Create score/ and write the manual score-image batch and per-voice settings.
-///              Report failure if a voice directory or settings file cannot be written.
+/// @function tune_author_write_score_image_batch(_dir, _folder, _compiled, _manual)
+/// @description Write score groups and, for developer ingestion, the manual batch and settings.
 /// @param {string} _dir       Newly authored tune directory
 /// @param {string} _folder    Tune file stem
 /// @param {struct} [_compiled] Compiled tune used to size the images
-/// @returns {string}  Written batch-file path, or an empty string when writing failed
+/// @param {bool} [_manual] Write the developer-only batch and settings.
+/// @returns {string} Written batch or groups path, or an empty string on failure.
 /// @reads  compiled tune, `<tune>/tune.meta.json` authored overrides
-/// @writes <tune>/score/render_score_images.bat, <tune>/score/abc_to_png_settings.json
+/// @writes score groups, and developer-only batch and per-voice score settings
 /// @objects none
 /// @callers tune_author_create_from_abc
-function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefined) {
+function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefined, _manual = true) {
 	var _score_dir = _dir + "score/";
 	var _images_dir = _dir + "images/";
 	if (!directory_exists(_score_dir)) directory_create(_score_dir);
@@ -789,10 +807,13 @@ function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefine
 	// Engraving consumes Prepared ABC, so score images follow the expanded, part-marked source.
 	var _abc_path = _dir + "prepared.abc";
 	var _batch_path = _score_dir + "render_score_images.bat";
-	var _batch = file_text_open_write(_batch_path);
-	if (_batch < 0) return "";
-	file_text_write_string(_batch, "@echo off\n");
-	file_text_write_string(_batch, "set \"PATH=C:\\tools;%PATH%\"\n");
+	var _batch = -1;
+	if (_manual) {
+		_batch = file_text_open_write(_batch_path);
+		if (_batch < 0) return "";
+		file_text_write_string(_batch, "@echo off\n");
+		file_text_write_string(_batch, "set \"PATH=C:\\tools;%PATH%\"\n");
+	}
 	var _pipe_voices = [];
 	var _known_pipe_voices = ["pipes_melody", "pipes_harmony1", "pipes_harmony2", "pipes_harmony3"];
 	var _compiled_voices = is_struct(_compiled) ? (_compiled[$ "voices"] ?? []) : [];
@@ -810,17 +831,19 @@ function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefine
 	var _group_count = 0;
 	for (var _voice_i = 0; _voice_i < array_length(_pipe_voices); _voice_i++) {
 		var _voice = _pipe_voices[_voice_i];
-		var _voice_dir = _score_dir + _voice + "/";
-		if (!directory_exists(_voice_dir)) directory_create(_voice_dir);
-		var _voice_settings = tune_author_write_score_settings(_score_dir, _width, _merge, _authored, _voice);
-		if (!directory_exists(_voice_dir) || _voice_settings == "") {
-			file_text_close(_batch);
-			show_debug_message("[SCORE-EXPORT] Could not write settings for " + _voice);
-			return "";
+		if (_manual) {
+			var _voice_dir = _score_dir + _voice + "/";
+			if (!directory_exists(_voice_dir)) directory_create(_voice_dir);
+			var _voice_settings = tune_author_write_score_settings(_score_dir, _width, _merge, _authored, _voice);
+			if (!directory_exists(_voice_dir) || _voice_settings == "") {
+				file_text_close(_batch);
+				show_debug_message("[SCORE-EXPORT] Could not write settings for " + _voice);
+				return "";
+			}
+			file_text_write_string(_batch,
+				tune_author_score_image_export_command(_abc_path, _voice_dir, _width, _voice_settings) + "\n"
+				+ "if errorlevel 1 exit /b %errorlevel%\n");
 		}
-		file_text_write_string(_batch,
-			tune_author_score_image_export_command(_abc_path, _voice_dir, _width, _voice_settings) + "\n"
-			+ "if errorlevel 1 exit /b %errorlevel%\n");
 		if (_group_count > 0) _groups_json += ",\n";
 		_groups_json += "    {\n"
 			+ "      \"group\": \"" + _voice + "\",\n"
@@ -833,20 +856,22 @@ function tune_author_write_score_image_batch(_dir, _folder, _compiled = undefine
 	_groups_json += "\n  ]\n}\n";
 	var _groups_path = _dir + _folder + ".score_groups.json";
 	if (!tune_author_write_text(_groups_path, _groups_json)) {
-		file_text_close(_batch);
+		if (_manual) file_text_close(_batch);
 		return "";
 	}
-	file_text_write_string(_batch, "if not exist \"" + _score_dir + "pipes_melody\\score_images.json\" exit /b 1\n");
-	file_text_close(_batch);
+	if (_manual) {
+		file_text_write_string(_batch, "if not exist \"" + _score_dir + "pipes_melody\\score_images.json\" exit /b 1\n");
+		file_text_close(_batch);
+	}
 
 	show_debug_message("[SCORE-EXPORT] " + _folder + " | width=" + string(_width)
 		+ " merge_split_bars=" + string(_merge)
 		+ " | pipe score groups=" + string(_group_count));
-	return _batch_path;
+	return _manual ? _batch_path : _groups_path;
 }
 
 /// @function tune_candidate_verify_artifacts(_dir, _folder, _compiled, _compiled_json, _abc_text)
-/// @description Verify the normal ingestion and render-input artifacts before publishing a candidate.
+/// @description Verify the normal ingestion and score-group artifacts before publishing a candidate.
 /// @param {string} _dir Isolated tune directory.
 /// @param {string} _folder Tune identity and artifact stem.
 /// @param {struct} _compiled Compiled tune produced by ingestion.
@@ -861,10 +886,8 @@ function tune_candidate_verify_artifacts(_dir, _folder, _compiled, _compiled_jso
 	var _compiled_name = "compiled/" + _folder + ".compiled.json";
 	var _compiled_file = tune_candidate_read_source(_dir + _compiled_name);
 	var _prepared_file = tune_candidate_read_source(_dir + "prepared.abc");
-	var _batch = tune_candidate_read_source(_dir + "score/render_score_images.bat");
 	if (!_compiled_file.ok || _compiled_file.text != _compiled_json
 		|| !_prepared_file.ok || _prepared_file.text == ""
-		|| !_batch.ok || _batch.text == ""
 		|| !tune_provenance_matches(_compiled[$ "provenance"], _abc_text, { annotations: [] })) return false;
 
 	var _manifest = tune_manifest_read(_dir);
@@ -903,10 +926,249 @@ function tune_candidate_verify_artifacts(_dir, _folder, _compiled, _compiled_jso
 			if (_voice == _known_voices[_v]) _known = true;
 		}
 		if (!_known || string(_group[$ "subdir"] ?? "") != _voice) return false;
-		var _settings_file = tune_candidate_read_source(_dir + "score/" + _voice + "/abc_to_png_settings.json");
-		if (!_settings_file.ok || _settings_file.text == "") return false;
-		var _settings = json_parse(_settings_file.text);
-		if (!is_struct(_settings) || string(_settings[$ "part_voice"] ?? "") != _voice) return false;
+	}
+	return true;
+}
+
+/// @function tune_candidate_render_fail(_candidate, _message)
+/// @description Record a derived-score failure without invalidating the ingested candidate.
+/// @param {struct} _candidate Session candidate.
+/// @param {string} _message Failure details.
+/// @returns {undefined}
+/// @reads candidate render state
+/// @writes candidate render state and debug output
+/// @objects none
+/// @callers tune_candidate_render_begin, tune_candidate_render_next, tune_candidate_render_poll
+function tune_candidate_render_fail(_candidate, _message) {
+	_candidate.render.status = "failed";
+	_candidate.render.message = _message;
+	show_debug_message("[SCORE-RENDER] " + _message);
+}
+
+/// @function tune_candidate_render_validate(_candidate, _dir, _voice)
+/// @description Validate a complete voice bundle and its physical PNG dimensions.
+/// @param {struct} _candidate Current candidate.
+/// @param {string} _dir Voice output directory ending with '/'.
+/// @param {string} _voice Canonical pipe voice.
+/// @returns {struct} Validation status, message and image filenames.
+/// @reads rendered score manifest, PNGs and compiled written bars
+/// @writes temporary sprites and debug output
+/// @objects none
+/// @callers tune_candidate_render_poll, tune_candidate_publish
+function tune_candidate_render_validate(_candidate, _dir, _voice) {
+	var _manifest;
+	try {
+		_manifest = scr_tune_parse_json_file(_dir + "score_images.json");
+	} catch (_error) {
+		return { ok: false, message: "Invalid score manifest for " + _voice + ": " + string(_error) };
+	}
+	var _images = is_struct(_manifest) ? _manifest[$ "images"] : undefined;
+	var _meta = is_struct(_manifest) ? _manifest[$ "image_meta"] : undefined;
+	var _structure = _candidate.compiled[$ "structure"];
+	var _bars = is_struct(_structure) ? _structure[$ "bars"] : undefined;
+	if (!is_array(_images) || !is_array(_meta) || !is_array(_bars)
+		|| array_length(_images) == 0 || array_length(_images) != array_length(_meta)) {
+		return { ok: false, message: "Missing or invalid score images/metadata for " + _voice + "." };
+	}
+	if (array_length(_images) != array_length(_bars)) {
+		return { ok: false, message: "Written mismatch for " + _voice + ": " + string(array_length(_bars))
+			+ " spans / " + string(array_length(_images)) + " images." };
+	}
+	if (string(_manifest[$ "part_voice"] ?? "") != _voice) {
+		return { ok: false, message: "Score manifest voice mismatch for " + _voice + "." };
+	}
+	var _has_pickup = _manifest[$ "has_pickup"];
+	if (!is_bool(_has_pickup)
+		|| real(_manifest[$ "bar_count"] ?? -1) != array_length(_images) - (_has_pickup ? 1 : 0)
+		|| real(_manifest[$ "pickup_image_index"] ?? -2) != (_has_pickup ? 0 : -1)) {
+		return { ok: false, message: "Invalid score bar or pickup count for " + _voice + "." };
+	}
+	var _maps = ["playback_to_image", "measure_map"];
+	for (var _m = 0; _m < array_length(_maps); _m++) {
+		var _map = _manifest[$ _maps[_m]];
+		if (!is_array(_map) || array_length(_map) != real(_manifest[$ "bar_count"] ?? -1)) {
+			return { ok: false, message: "Invalid " + _maps[_m] + " count for " + _voice + "." };
+		}
+		for (var _mi = 0; _mi < array_length(_map); _mi++) {
+			var _index = _map[_mi];
+			if (!is_real(_index) || floor(_index) != _index || _index < 0 || _index >= array_length(_images)
+				|| _index != _mi + (_has_pickup ? 1 : 0)) {
+				return { ok: false, message: "Invalid " + _maps[_m] + " image index for " + _voice + "." };
+			}
+		}
+	}
+	for (var _i = 0; _i < array_length(_images); _i++) {
+		var _name = _images[_i];
+		var _item = _meta[_i];
+		var _number = string(_i + (_has_pickup ? 0 : 1));
+		while (string_length(_number) < 3) _number = "0" + _number;
+		if (!is_string(_name) || _name != "m" + _number + ".png"
+			|| !is_struct(_item) || string(_item[$ "file"] ?? "") != _name) {
+			return { ok: false, message: "Invalid score image order or metadata for " + _voice + "." };
+		}
+		if (!file_exists(_dir + _name)) return { ok: false, message: "Missing score image " + _name + " for " + _voice + "." };
+		var _sprite = sprite_add(_dir + _name, 1, false, false, 0, 0);
+		if (!sprite_exists(_sprite)) return { ok: false, message: "Cannot load score image " + _name + " for " + _voice + "." };
+		var _width = sprite_get_width(_sprite);
+		var _height = sprite_get_height(_sprite);
+		sprite_delete(_sprite);
+		if (_width != real(_item[$ "width_px"] ?? 0) || _height != real(_item[$ "height_px"] ?? 0)) {
+			return { ok: false, message: "Score PNG dimensions differ from metadata for " + _name + "." };
+		}
+	}
+	return { ok: true, images: _images, message: "" };
+}
+
+/// @function tune_candidate_render_next(_candidate)
+/// @description Start the next voice in a unique candidate-owned attempt.
+/// @param {struct} _candidate Current candidate.
+/// @returns {bool} Whether a contained renderer job started.
+/// @reads candidate artifacts, render state and bundled renderer
+/// @writes candidate attempt files, render state and debug output
+/// @objects none
+/// @callers tune_candidate_render_begin, tune_candidate_render_poll
+function tune_candidate_render_next(_candidate) {
+	var _render = _candidate.render;
+	var _slot = tune_candidate_slot_dir(_candidate.revision);
+	var _tune_dir = _slot + "tune/";
+	var _root = _slot + "render/";
+	if (!scr_path_ensure_parent_dir(_root + ".keep")) {
+		tune_candidate_render_fail(_candidate, "Cannot create candidate render workspace.");
+		return false;
+	}
+	var _attempt = score_renderer_attempt_create(_root);
+	if (_attempt == "") {
+		tune_candidate_render_fail(_candidate, "Cannot create render attempt: " + score_renderer_error());
+		return false;
+	}
+	_attempt += "/";
+	var _voice = _render.voices[_render.index];
+	var _manifest = tune_manifest_read(_tune_dir);
+	var _authored = is_struct(_manifest) ? _manifest[$ "authored"] : undefined;
+	var _width = tune_author_score_resolve_image_width(_candidate.compiled, _authored);
+	var _merge = tune_author_score_setting_bool(_authored, "score_merge_split_bars");
+	var _settings = tune_author_write_score_settings(_attempt, _width, _merge, _authored, _voice);
+	if (_settings == "" || !tune_candidate_copy_verified(_settings, _attempt + "settings.json")
+		|| !tune_candidate_copy_verified(_tune_dir + "prepared.abc", _attempt + "prepared.abc")) {
+		tune_candidate_render_fail(_candidate, "Cannot prepare render attempt for " + _voice + ".");
+		return false;
+	}
+	_render.attempt = _attempt;
+	if (score_renderer_start(working_directory + "score_renderer/", _attempt, _width) != 0) {
+		tune_candidate_render_fail(_candidate, "Cannot start score rendering: " + score_renderer_error());
+		return false;
+	}
+	_render.status = "rendering";
+	_render.message = "Rendering score: " + _voice + ".";
+	return true;
+}
+
+/// @function tune_candidate_render_begin(_candidate)
+/// @description Initialize the candidate's derived-score job and start its first pipe voice.
+/// @param {struct} _candidate Successfully ingested candidate.
+/// @returns {undefined}
+/// @reads candidate score groups and compiled data
+/// @writes candidate render state and attempt files
+/// @objects none
+/// @callers scr_tune_workbench_import_path
+function tune_candidate_render_begin(_candidate) {
+	_candidate.render = { status: "preparing", message: "", revision: _candidate.revision, index: 0, voices: [], attempts: [], attempt: "" };
+	try {
+		var _dir = tune_candidate_slot_dir(_candidate.revision) + "tune/";
+		var _manifest = tune_manifest_read(_dir);
+		var _uid = is_struct(_manifest) ? string(_manifest[$ "tune_uid"] ?? "") : "";
+		var _groups = scr_tune_parse_json_file(_dir + _uid + ".score_groups.json");
+		var _list = is_struct(_groups) ? _groups[$ "groups"] : undefined;
+		if (!is_array(_list) || array_length(_list) == 0) {
+			tune_candidate_render_fail(_candidate, "Candidate score groups are missing or invalid.");
+			return;
+		}
+		var _known = ["pipes_melody", "pipes_harmony1", "pipes_harmony2", "pipes_harmony3"];
+		for (var _i = 0; _i < array_length(_list); _i++) {
+			var _group = _list[_i];
+			var _voice = is_struct(_group) ? string(_group[$ "part_voice"] ?? "") : "";
+			if (!array_contains(_known, _voice) || array_contains(_candidate.render.voices, _voice)
+				|| string(_group[$ "subdir"] ?? "") != _voice) {
+				tune_candidate_render_fail(_candidate, "Candidate score group is invalid.");
+				return;
+			}
+			array_push(_candidate.render.voices, _voice);
+		}
+		tune_candidate_render_next(_candidate);
+	} catch (_error) {
+		tune_candidate_render_fail(_candidate, "Cannot prepare candidate score: " + string(_error));
+	}
+}
+
+/// @function tune_candidate_render_poll(_candidate)
+/// @description Poll a candidate's contained job, validate every voice, and promote only complete bundles.
+/// @param {struct} _candidate Candidate owning the active job.
+/// @returns {bool} Whether the render state changed.
+/// @reads candidate artifacts, renderer status and attempt output
+/// @writes candidate render state, verified score files and debug output
+/// @objects none
+/// @callers scr_tune_workbench_render_tick
+function tune_candidate_render_poll(_candidate) {
+	var _render = _candidate.render;
+	if (_render.status != "rendering" && _render.status != "cancelling") return false;
+	var _status = score_renderer_poll();
+	if (_status == -1) return false;
+	if (_status == -2) {
+		var _message = "Cannot query renderer; candidate files are retained: " + score_renderer_error();
+		if (_render.message != _message) {
+			_render.message = _message;
+			show_debug_message("[SCORE-RENDER] " + _message);
+			return true;
+		}
+		return false;
+	}
+	if (_status == -3) {
+		_render.status = "cancelled";
+		_render.message = "Score rendering cancelled.";
+		return true;
+	}
+	var _voice = _render.voices[_render.index];
+	if (_status != 0) {
+		tune_candidate_render_fail(_candidate, "Score render failed for " + _voice + " (exit " + string(_status)
+			+ "); log: " + _render.attempt + "render.log");
+		return true;
+	}
+	try {
+		var _current = tune_candidate_load(_candidate);
+		if (string(_current[$ "status"] ?? "") != "ready") {
+			tune_candidate_render_fail(_candidate, "Candidate changed while rendering: " + string(_current[$ "message"] ?? "validation failed"));
+			return true;
+		}
+		var _validated = tune_candidate_render_validate(_candidate, _render.attempt, _voice);
+		if (!_validated.ok) {
+			tune_candidate_render_fail(_candidate, _validated.message);
+			return true;
+		}
+		array_push(_render.attempts, { voice: _voice, dir: _render.attempt, images: _validated.images });
+		_render.index += 1;
+		if (_render.index < array_length(_render.voices)) {
+			tune_candidate_render_next(_candidate);
+			return true;
+		}
+		var _score = tune_candidate_slot_dir(_candidate.revision) + "tune/score/";
+		for (var _v = 0; _v < array_length(_render.attempts); _v++) {
+			var _bundle = _render.attempts[_v];
+			var _destination = _score + _bundle.voice + "/";
+			if (!scr_path_ensure_parent_dir(_destination + ".keep")
+				|| !tune_candidate_copy_verified(_bundle.dir + "score_images.json", _destination + "score_images.json")) {
+				throw "Cannot promote score manifest for " + _bundle.voice + ".";
+			}
+			for (var _i = 0; _i < array_length(_bundle.images); _i++) {
+				var _name = _bundle.images[_i];
+				if (!tune_candidate_copy_verified(_bundle.dir + _name, _destination + _name)) {
+					throw "Cannot promote score image " + _name + ".";
+				}
+			}
+		}
+		_render.status = "ready";
+		_render.message = "Score rendering complete.";
+	} catch (_error) {
+		tune_candidate_render_fail(_candidate, "Score validation or promotion failed: " + string(_error));
 	}
 	return true;
 }
@@ -1818,7 +2080,7 @@ function tune_author_create_from_abc(_abc_text, _title_override = "", _destinati
 		}
 	}
 
-	var _score_batch_path = tune_author_write_score_image_batch(_dir, _folder, _compiled);
+	var _score_batch_path = tune_author_write_score_image_batch(_dir, _folder, _compiled, !_candidate);
 	if (_score_batch_path == "") {
 		show_debug_message("[SCORE-EXPORT] WARNING could not write score export batch for " + _folder);
 		if (_candidate) {
@@ -1826,7 +2088,7 @@ function tune_author_create_from_abc(_abc_text, _title_override = "", _destinati
 			_result.write_failed = true;
 			return _result;
 		}
-	} else {
+	} else if (!_candidate) {
 		show_debug_message("[SCORE-EXPORT] Run " + _score_batch_path);
 	}
 

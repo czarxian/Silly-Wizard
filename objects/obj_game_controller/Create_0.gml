@@ -77,6 +77,7 @@ if (!variable_global_exists("METRONOME_SAMPLE_PRIORITY")) {
 	show_debug_message("[PATHS] ide_mode=" + string(scr_path_is_ide_runtime()));
 	show_debug_message("[PATHS] tune_workspace=" + scr_path("tunes"));
 	show_debug_message("[PATHS] data_root=" + scr_path("data"));
+	show_debug_message("[SCORE RENDERER] deployment_root=" + scr_path_normalize_dir(working_directory + "score_renderer/"));
 	show_debug_message("[PATHS] migration=" + string(_paths_migrated));
 	if (script_exists(asset_get_index("diag_session_marker_write"))) {
 		diag_session_marker_write("startup", -1);

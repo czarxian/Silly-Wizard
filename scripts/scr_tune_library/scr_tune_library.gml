@@ -1833,16 +1833,21 @@ function scr_tune_workbench_refresh_candidate(_picker)
 }
 
 /// @function scr_tune_workbench_discard_candidate(_picker, _restore_fields)
-/// @description Stop preview and discard the current candidate, retaining its slot on cleanup failure.
+/// @description Stop preview and discard the candidate only after rendering drains, retaining its slot on failure.
 /// @param {instance} _picker Tune Workbench picker.
 /// @param {bool} [_restore_fields] Restore selected-tune fields after candidate exit.
 /// @returns {bool} Whether the candidate was discarded.
-/// @reads picker candidate cleanup identity, preview and selected tune
+/// @reads picker candidate cleanup identity, render state, preview and selected tune
 /// @writes candidate files, picker candidate/detail/field state, MIDI output and migrated preferences after candidate exit
 /// @objects obj_tune_picker
 /// @callers scr_tune_workbench_handle_candidate_click, scr_tune_workbench_accept_candidate
 function scr_tune_workbench_discard_candidate(_picker, _restore_fields = true) {
     scr_tune_workbench_preview_stop(_picker);
+    var _render = is_struct(_picker.candidate_data) ? _picker.candidate_data[$ "render"] : undefined;
+    if (is_struct(_render) && (_render.status == "rendering" || _render.status == "cancelling")) {
+        _picker.candidate_message = "Wait for score rendering to stop before removing the candidate.";
+        return false;
+    }
     var _was_active = _picker.candidate_active;
     var _revision = scr_tune_picker_get_instance_var(_picker, "candidate_cleanup_revision", 0);
     if (_revision > 0 && !tune_candidate_discard(_revision)) {
@@ -1860,6 +1865,7 @@ function scr_tune_workbench_discard_candidate(_picker, _restore_fields = true) {
     _picker.candidate_data = { status: "empty" };
     _picker.candidate_active = false;
     _picker.candidate_preview_settings = undefined;
+    _picker.candidate_render_action = undefined;
     _picker.candidate_cleanup_revision = 0;
     _picker.candidate_part_channel = -1;
     _picker.detail_tab = "Overview";
@@ -1871,10 +1877,10 @@ function scr_tune_workbench_discard_candidate(_picker, _restore_fields = true) {
 }
 
 /// @function scr_tune_workbench_accept_candidate(_picker)
-/// @description Publish the candidate, refresh the picker and discard staging after publication.
+/// @description Publish a drained candidate, refresh the picker and discard staging after publication.
 /// @param {instance} _picker Tune Workbench picker.
 /// @returns {bool} Whether publication succeeded.
-/// @reads candidate artifacts, library manifests and picker state
+/// @reads candidate artifacts, render state, library manifests and picker state
 /// @writes workspace tune, library index, global.tune_library, picker state and MIDI output
 /// @objects obj_tune_picker
 /// @callers scr_tune_workbench_handle_candidate_click
@@ -1890,11 +1896,14 @@ function scr_tune_workbench_accept_candidate(_picker) {
         return false;
     }
     if (!_result.ok) {
+        _picker.detail_cache_uid = "";
         _picker.candidate_message = _result.message;
         return false;
     }
     _candidate[$ "published"] = true;
     var _message = "Tune accepted.";
+    var _render = _candidate[$ "render"];
+    if (is_struct(_render) && _render.status == "failed") _message += " " + string(_render.message);
     try {
         var _refreshed = scr_tune_picker_populate();
         var _library = scr_tune_picker_get_library(_picker);
@@ -1913,6 +1922,86 @@ function scr_tune_workbench_accept_candidate(_picker) {
     }
     _picker.candidate_message = _message;
     return true;
+}
+
+/// @function scr_tune_workbench_queue_render_action(_picker, _kind, _path)
+/// @description Defer candidate actions until the owned renderer job has drained.
+/// @param {instance} _picker Tune Workbench picker.
+/// @param {string} _kind accept, cancel, or replace.
+/// @param {string} [_path] Replacement ABC path.
+/// @returns {bool} Whether the action was deferred or cancellation failed.
+/// @reads candidate render state and native job
+/// @writes candidate pending action, render state and status
+/// @objects obj_tune_picker
+/// @callers scr_tune_workbench_handle_candidate_click
+function scr_tune_workbench_queue_render_action(_picker, _kind, _path = "") {
+    var _candidate = _picker.candidate_data;
+    var _render = is_struct(_candidate) ? _candidate[$ "render"] : undefined;
+    if (!is_struct(_render) || (_render.status != "rendering" && _render.status != "cancelling")) return false;
+    scr_tune_workbench_preview_stop(_picker);
+    if (_kind != "accept" && _render.status == "rendering") {
+        if (score_renderer_cancel() != 0) {
+            _picker.candidate_message = "Cannot stop score rendering: " + score_renderer_error();
+            show_debug_message("[SCORE-RENDER] " + _picker.candidate_message);
+            return true;
+        }
+        _render.status = "cancelling";
+        _render.message = "Stopping score rendering.";
+    }
+    _picker.candidate_render_action = { kind: _kind, path: _path, revision: _candidate.revision };
+    _picker.candidate_message = _kind == "accept" ? "Accept will continue when score rendering finishes." : "Stopping score rendering.";
+    return true;
+}
+
+/// @function scr_tune_workbench_render_tick(_picker)
+/// @description Poll candidate rendering even when the Workbench is hidden, then run deferred actions.
+/// @param {instance} _picker Tune Workbench picker.
+/// @returns {undefined}
+/// @reads candidate identity, renderer status and deferred action
+/// @writes candidate state, score files, picker cache and deferred action
+/// @objects obj_tune_picker
+/// @callers obj_tune_picker Step
+function scr_tune_workbench_render_tick(_picker) {
+    var _candidate = _picker.candidate_data;
+    var _render = is_struct(_candidate) ? _candidate[$ "render"] : undefined;
+    if (!is_struct(_render) || (_render.status != "rendering" && _render.status != "cancelling")) return;
+    if (real(_candidate.revision) != real(_picker.candidate_cleanup_revision)
+        || real(_render.revision) != real(_candidate.revision)) {
+        if (_render.status == "rendering") {
+            if (score_renderer_cancel() == 0) _render.status = "cancelling";
+            else show_debug_message("[SCORE-RENDER] Cannot cancel stale job: " + score_renderer_error());
+        }
+        var _stale_status = score_renderer_poll();
+        if (_stale_status != -1 && _stale_status != -2) {
+            _render.status = "failed";
+            _render.message = "Stale score output was discarded.";
+            _picker.candidate_render_action = undefined;
+        }
+        _picker.candidate_message = "Candidate identity changed during score rendering; files were retained.";
+        return;
+    }
+    if (tune_candidate_render_poll(_candidate)) {
+        _picker.detail_cache_uid = "";
+        _picker.candidate_message = _render.message;
+    }
+    if (_render.status == "rendering" || _render.status == "cancelling") return;
+    var _action = _picker.candidate_render_action;
+    _picker.candidate_render_action = undefined;
+    if (!is_struct(_action)) return;
+    if (_action.revision != _candidate.revision) {
+        _picker.candidate_message = "Stale candidate action was not applied.";
+        return;
+    }
+    if (_action.kind == "accept") {
+        scr_tune_workbench_accept_candidate(_picker);
+    } else if (_action.kind == "cancel") {
+        var _published = bool(scr_tune_struct_get(_candidate, "published", false));
+        if (scr_tune_workbench_discard_candidate(_picker)) {
+            _picker.candidate_message = _published ? "Candidate staging removed; tune remains accepted." : "Candidate cancelled.";
+        }
+    } else if (_action.kind == "replace") {
+        scr_tune_workbench_import_path(_picker, _action.path);
+    }
 }
 
 /// @function scr_tune_workbench_handle_detail_click(_entry, _gui_x, _gui_y)
@@ -2443,10 +2532,10 @@ function scr_tune_picker_draw_box(_rect, _sprite, _hovered = false, _selected = 
     }
 
     /// @function scr_tune_workbench_detail_prepare(_entry)
-    /// @description Cache accepted-tune or isolated candidate manifests, artifacts and selected-part Score sprites.
+    /// @description Cache tune artifacts and selected-part Score sprites, gating candidate Score on completed rendering.
     /// @param {struct} _entry Selected tune library row or candidate placeholder.
     /// @returns {bool} True when the tune identity is cached.
-    /// @reads tune manifests, compiled data, raw/prepared ABC, score assets, candidate data and part, global.selected_player_tune_channel.
+    /// @reads tune manifests, compiled data, raw/prepared ABC, score assets, candidate render state and part, global.selected_player_tune_channel.
     /// @writes selected obj_tune_picker detail cache and preview sprites.
     /// @objects obj_tune_picker (read+write)
     /// @callers scr_tune_workbench_draw_details
@@ -2515,7 +2604,12 @@ function scr_tune_picker_draw_box(_rect, _sprite, _hovered = false, _selected = 
         var _score_manifest = undefined;
         var _score_error = "";
         var _score_dir = _dir + "score/";
-        if (_artifact != "") {
+        var _render = _candidate_active ? _candidate[$ "render"] : undefined;
+        var _score_available = !_candidate_active || (is_struct(_render) && _render.status == "ready");
+        if (_candidate_active && !_score_available && is_struct(_render)) {
+            _score_error = string(_render[$ "message"] ?? "Score is not available.");
+        }
+        if (_artifact != "" && _score_available) {
             try {
                 _score_manifest = scr_score_manifest_read(_artifact, _channel);
                 if (is_struct(_score_manifest)) {
@@ -3268,7 +3362,7 @@ function scr_tune_workbench_preview_step() {
     }
 
     /// @function scr_tune_workbench_draw_details(_entry, _pane, _gui_x, _gui_y)
-    /// @description Draw selected content; candidate Rhythm uses staged data and session preview settings without player preferences.
+    /// @description Draw selected content and candidate render diagnostics; candidate Rhythm uses staged data and session settings.
     /// @param {struct} _entry Selected tune library row or candidate placeholder.
     /// @param {struct} _pane Detail-pane rectangle.
     /// @param {real} _gui_x GUI pointer x.
@@ -3342,7 +3436,12 @@ function scr_tune_workbench_preview_step() {
             array_push(_diagnostic_rows, _summary);
             if (variable_struct_exists(_candidate, "ingested")) {
                 array_push(_diagnostic_rows, bool(_candidate.ingested)
-                    ? "Tune ingested; Score render is manual." : "Ingestion did not complete.");
+                    ? "Tune ingested." : "Ingestion did not complete.");
+            }
+            var _candidate_render = _candidate[$ "render"];
+            if (is_struct(_candidate_render)) {
+                var _render_rows = scr_tune_workbench_wrap_line(string(_candidate_render.message), _detail_w, _normal_small, fnt_measure);
+                for (var _rr = 0; _rr < array_length(_render_rows); _rr++) array_push(_diagnostic_rows, _render_rows[_rr]);
             }
             array_push(_diagnostic_rows, string(scr_tune_struct_get(_candidate, "source_name", "")));
             if (!is_array(_items) || array_length(_items) == 0) array_push(_diagnostic_rows, "No diagnostics.");
@@ -3515,7 +3614,9 @@ function scr_tune_workbench_preview_step() {
                         array_push(_problems, "Score assets loaded: " + string(_loaded_images) + "/" + string(_image_count) + ".");
                     }
                     var _score_count_mismatch = _image_count < 0 || _image_count != array_length(_bars);
-                    if (_score_count_mismatch) {
+                    var _render_state = _candidate_active ? _picker.candidate_data[$ "render"] : undefined;
+                    var _render_busy = is_struct(_render_state) && (_render_state.status == "rendering" || _render_state.status == "cancelling");
+                    if (_score_count_mismatch && !_render_busy) {
                         array_push(_problems, "WRITTEN MISMATCH: " + string(array_length(_bars)) + " spans / "
                             + (_image_count >= 0 ? string(_image_count) : "no image list") + " images");
                     }
@@ -4041,8 +4142,71 @@ function scr_tune_workbench_draw_pane(_pane, _gui_x, _gui_y) {
     return _drawn;
 }
 
+/// @function scr_tune_workbench_import_path(_picker, _path)
+/// @description Replace the drained candidate and ingest a selected ABC, then start score rendering.
+/// @param {instance} _picker Tune Workbench picker.
+/// @param {string} _path Selected ABC path.
+/// @returns {undefined}
+/// @reads selected ABC and candidate state
+/// @writes candidate artifacts, render state, picker fields and MIDI output
+/// @objects obj_tune_picker
+/// @callers scr_tune_workbench_handle_candidate_click, scr_tune_workbench_render_tick
+function scr_tune_workbench_import_path(_picker, _path) {
+    scr_tune_workbench_preview_stop(_picker);
+    var _restore_after_failed_import = _picker.candidate_active;
+    if (_picker.candidate_cleanup_revision > 0 && !scr_tune_workbench_discard_candidate(_picker, false)) return;
+    scr_tune_picker_set_instance_var(_picker, "view_search_focused", false);
+    keyboard_string = "";
+    scr_tune_picker_set_instance_var(_picker, "candidate_data", { status: "empty" });
+    scr_tune_picker_set_instance_var(_picker, "candidate_active", false);
+    scr_tune_picker_set_instance_var(_picker, "view_layout", undefined);
+    scr_tune_picker_set_instance_var(_picker, "candidate_part_channel", -1);
+    scr_tune_picker_set_instance_var(_picker, "detail_tab", "Overview");
+    scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
+    var _result;
+    try {
+        _result = tune_candidate_import(_path);
+    } catch (_import_error) {
+        show_debug_message("[TUNE-WORKBENCH] Candidate import failed: " + string(_import_error));
+        scr_tune_picker_set_instance_var(_picker, "candidate_message", "Candidate import failed; see debug output.");
+        if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
+        return;
+    }
+    scr_tune_picker_set_instance_var(_picker, "candidate_message", _result.message);
+    if (!_result.ok) {
+        if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
+        return;
+    }
+    var _candidate = _result.candidate;
+    if (_candidate.status != "ready") {
+        scr_tune_picker_set_instance_var(_picker, "candidate_message", string(scr_tune_struct_get(_candidate, "message", "Could not reload the candidate.")));
+        if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
+        return;
+    }
+    scr_tune_picker_set_instance_var(_picker, "candidate_data", _candidate);
+    scr_tune_picker_set_instance_var(_picker, "candidate_cleanup_revision", _candidate.revision);
+    scr_tune_picker_set_instance_var(_picker, "candidate_active", true);
+    _picker.candidate_preview_settings = undefined;
+    if (bool(scr_tune_struct_get(_candidate, "ingested", false))
+        && bool(scr_tune_struct_get(_candidate, "compiled_ok", false))
+        && is_struct(scr_tune_struct_get(_candidate, "compiled", undefined))) {
+        var _candidate_bpm = real(scr_tune_struct_get(_candidate.compiled, "tempo_default", 0));
+        _picker.candidate_preview_settings = {
+            bpm: _candidate_bpm > 0 ? _candidate_bpm : 120,
+            swing_mult: 0,
+            gracenote_override_ms: 0,
+            bpm_from_fallback: _candidate_bpm <= 0
+        };
+        tune_candidate_render_begin(_candidate);
+    }
+    scr_tune_picker_sync_selected_entry_ui();
+    scr_tune_picker_set_instance_var(_picker, "detail_tab", "Diagnostics");
+    scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
+    scr_tune_picker_set_instance_var(_picker, "detail_scroll_offset", 0);
+}
+
 /// @function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y)
-/// @description Route Preview, candidate Accept/Cancel and browser import/candidate selection.
+/// @description Route Preview and candidate actions, deferring lifecycle changes until rendering drains.
 /// @param {real} _gui_x Pointer x.
 /// @param {real} _gui_y Pointer y.
 /// @returns {bool} Whether a control handled the click.
@@ -4073,13 +4237,14 @@ function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
             && bool(scr_tune_struct_get(_accept_candidate, "compiled_ok", false))
             && !bool(scr_tune_struct_get(_accept_candidate, "validation_failed", false))
             && !bool(scr_tune_struct_get(_accept_candidate, "published", false))) {
-            scr_tune_workbench_accept_candidate(_picker);
+            if (!scr_tune_workbench_queue_render_action(_picker, "accept")) scr_tune_workbench_accept_candidate(_picker);
         }
         return true;
     }
     if (scr_tune_picker_rect_contains(_picker.candidate_cancel_rect, _gui_x, _gui_y)) {
         _picker.workbench_status_candidate = "";
         if (_picker.candidate_active) {
+            if (scr_tune_workbench_queue_render_action(_picker, "cancel")) return true;
             var _published = bool(scr_tune_struct_get(_picker.candidate_data, "published", false));
             if (scr_tune_workbench_discard_candidate(_picker)) {
                 _picker.candidate_message = _published ? "Candidate staging removed; tune remains accepted." : "Candidate cancelled.";
@@ -4099,57 +4264,9 @@ function scr_tune_workbench_handle_candidate_click(_gui_x, _gui_y) {
                 string(scr_tune_struct_get(_selection, "message", "File selection is not supported on this platform.")));
             return true;
         }
-        scr_tune_workbench_preview_stop(_picker);
-        var _restore_after_failed_import = _picker.candidate_active;
-        if (_picker.candidate_cleanup_revision > 0 && !scr_tune_workbench_discard_candidate(_picker, false)) return true;
-        scr_tune_picker_set_instance_var(_picker, "view_search_focused", false);
-        keyboard_string = "";
-        scr_tune_picker_set_instance_var(_picker, "candidate_data", { status: "empty" });
-        scr_tune_picker_set_instance_var(_picker, "candidate_active", false);
-        scr_tune_picker_set_instance_var(_picker, "view_layout", undefined);
-        scr_tune_picker_set_instance_var(_picker, "candidate_part_channel", -1);
-        scr_tune_picker_set_instance_var(_picker, "detail_tab", "Overview");
-        scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
-        var _result;
-        try {
-            _result = tune_candidate_import(_selection.path);
-        } catch (_import_error) {
-            show_debug_message("[TUNE-WORKBENCH] Candidate import failed: " + string(_import_error));
-            scr_tune_picker_set_instance_var(_picker, "candidate_message",
-                "Candidate import failed; see debug output.");
-            if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
-            return true;
+        if (!scr_tune_workbench_queue_render_action(_picker, "replace", _selection.path)) {
+            scr_tune_workbench_import_path(_picker, _selection.path);
         }
-        scr_tune_picker_set_instance_var(_picker, "candidate_message", _result.message);
-        if (!_result.ok) {
-            if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
-            return true;
-        }
-        var _candidate = _result.candidate;
-        if (_candidate.status != "ready") {
-            scr_tune_picker_set_instance_var(_picker, "candidate_message", string(scr_tune_struct_get(_candidate, "message", "Could not reload the candidate.")));
-            if (_restore_after_failed_import && !scr_tune_picker_sync_selected_entry_ui()) scr_tune_workbench_sync_preview_fields(undefined);
-            return true;
-        }
-        scr_tune_picker_set_instance_var(_picker, "candidate_data", _candidate);
-        scr_tune_picker_set_instance_var(_picker, "candidate_cleanup_revision", _candidate.revision);
-        scr_tune_picker_set_instance_var(_picker, "candidate_active", true);
-        _picker.candidate_preview_settings = undefined;
-        if (bool(scr_tune_struct_get(_candidate, "ingested", false))
-            && bool(scr_tune_struct_get(_candidate, "compiled_ok", false))
-            && is_struct(scr_tune_struct_get(_candidate, "compiled", undefined))) {
-            var _candidate_bpm = real(scr_tune_struct_get(_candidate.compiled, "tempo_default", 0));
-            _picker.candidate_preview_settings = {
-                bpm: _candidate_bpm > 0 ? _candidate_bpm : 120,
-                swing_mult: 0,
-                gracenote_override_ms: 0,
-                bpm_from_fallback: _candidate_bpm <= 0
-            };
-        }
-        scr_tune_picker_sync_selected_entry_ui();
-        scr_tune_picker_set_instance_var(_picker, "detail_tab", "Diagnostics");
-        scr_tune_picker_set_instance_var(_picker, "detail_cache_uid", "");
-        scr_tune_picker_set_instance_var(_picker, "detail_scroll_offset", 0);
         return true;
     }
     if (scr_tune_picker_rect_contains(scr_tune_picker_get_instance_var(_picker, "candidate_view_rect", undefined), _gui_x, _gui_y)) {
